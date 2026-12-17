@@ -88,6 +88,18 @@ describe('measure', () => {
     await h.measureGoals(Date.now() + 2000, true)
     expect(m.value).toBe(0)
   })
+  it('reads on with no Graphics only while held awake on power: lid shut, seats working', async () => {
+    h.setGoals(null, [{ text: 'g', metric: metric('site', 'echo 1') }])
+    await h.measureGoals(Date.now(), true)
+    const m = h.getDirective()!.goalMetrics![0]!
+    m.cmd = 'echo 2'
+    ;(h as any).darkWake = async () => true
+    await h.measureGoals(Date.now(), true)
+    expect(m.value).toBe(1)
+    ;(h as any).awake.assertion = { stop() {} }
+    await h.measureGoals(Date.now(), true)
+    expect(m.value).toBe(2)
+  })
   it('records a fall to 0 when the re-read agrees', async () => {
     writeFileSync(join(home, 'v'), '1')
     h.setGoals(null, [{ text: 'g', metric: metric('up', 'cat v') }])
@@ -262,6 +274,32 @@ describe('goal history and output-without-outcome flag', () => {
     expect(out).toContain('Every goal number counts your own work. Add one outcome number')
     expect(out).not.toContain('Output without outcome')
   })
+  describe('direction note', () => {
+    it('names outcome metrics without better in one line, and drops them once set or tagged output', async () => {
+      h.setGoals(null, [{ text: 'a', metric: metric('replies', 'echo 1') }, { text: 'b', metric: { ...metric('visits', 'echo 1'), kind: 'outcome' as const } }, { text: 'c', metric: { ...metric('tests', 'echo 1'), kind: 'output' as const } }, { text: 'd', metric: { ...metric('signups', 'echo 1'), kind: 'outcome' as const, better: 'up' as const } }])
+      const t = await first()
+      const note = lines(t).split('\n').filter(l => l.includes('no direction'))
+      expect(note).toHaveLength(1)
+      expect(note[0]).toContain('"replies", "visits"')
+      expect(note[0]).toContain('so Holon does not count their moves as progress')
+      expect(note[0]).toContain('set_goals with better')
+      expect(note[0]).not.toContain('tests')
+      expect(note[0]).not.toContain('signups')
+      h.setGoals(null, [{ text: 'a', metric: { ...metric('replies', 'echo 1'), better: 'up' as const } }])
+      expect(lines(t)).not.toContain('no direction')
+    })
+    it('names metrics with a direction and no kind in one line, and drops them once tagged', async () => {
+      h.setGoals(null, [{ text: 'a', metric: { ...metric('beating market', 'echo 0'), better: 'up' as const } }, { text: 'b', metric: { ...metric('scored', 'echo 1'), kind: 'output' as const, better: 'up' as const } }, { text: 'c', metric: metric('replies', 'echo 1') }])
+      const t = await first()
+      const note = lines(t).split('\n').filter(l => l.includes('no kind'))
+      expect(note).toHaveLength(1)
+      expect(note[0]).toContain('"beating market"')
+      expect(note[0]).not.toContain('scored')
+      expect(note[0]).not.toContain('replies')
+      h.setGoals(null, [{ text: 'a', metric: { ...metric('beating market', 'echo 0'), kind: 'outcome' as const } }])
+      expect(lines(t)).not.toContain('no kind')
+    })
+  })
   describe('noisy untagged metric note', () => {
     const noteOf = (kind: 'output' | 'outcome' | undefined, changes: number) => {
       h.setGoals(null, [{ text: 'a', metric: { ...metric('tests', 'echo 7'), ...(kind ? { kind } : {}) } }])
@@ -289,47 +327,57 @@ describe('goal history and output-without-outcome flag', () => {
       writeFileSync(join(home, 'goal-history.jsonl'), [0, 1, 2, 3].map(i => row('x', (i + 1) * min, i)).concat([0, 1, 2, 3].map(i => row('y', (i - 5) * day, i))).join('\n') + '\n')
       const out = lines(t + 60 * min)
       expect(out).toContain('G1 "x" changed 3 times')
-      expect(out).not.toContain('"y"')
+      expect(out.split('\n').filter(l => l.includes('changed')).join('')).not.toContain('"y"')   // the direction note may name y; the noisy note may not
     })
   })
-  it('writes kind only on output rows, and goals-moved skips them', async () => {
-    h.setGoals(null, [{ text: 'a', metric: metric('replies', 'echo 1') }, { text: 'b', metric: { ...metric('tests', 'echo 1'), kind: 'output' as const } }])
+  it('writes kind only on output rows, and setGoals keeps better', async () => {
+    h.setGoals(null, [{ text: 'a', metric: metric('replies', 'echo 1') }, { text: 'b', metric: { ...metric('tests', 'echo 1'), kind: 'output' as const } }, { text: 'c', metric: { ...metric('visits', 'echo 1'), kind: 'outcome' as const, better: 'up' as const } }])
     await first(); await h.measureGoals(Date.now(), true)
     const rows = hist()
     expect(rows.find(r => r.name === 'replies')).not.toHaveProperty('kind')
     expect(rows.find(r => r.name === 'tests').kind).toBe('output')
-    const fake = mkdtempSync(join(tmpdir(), 'gm-'))
-    const mk = (kind?: string) => [0, 1].map(v => JSON.stringify({ at: new Date().toISOString(), name: 'n', value: v, ...(kind ? { kind } : {}) })).join('\n') + '\n'
-    const run = (kind?: string) => { mkdirSync(join(fake, '.holon'), { recursive: true }); writeFileSync(join(fake, '.holon', 'goal-history.jsonl'), mk(kind)); return execFileSync(process.execPath, [join(__dirname, '../../../scripts/goals-moved.ts')], { env: { ...process.env, HOME: fake }, encoding: 'utf8' }).trim() }
-    expect(run()).toBe('1')
-    expect(run('output')).toBe('0')
+    expect(h.getDirective()!.goalMetrics![2]!.better).toBe('up')
   })
-  it('goals-moved: repeats are not moves, and a metric tagged output today drops its older untagged rows', () => {
+  it('a new command for the same metric name keeps its kind and better when the call leaves them out', () => {
+    h.setGoals(null, [{ text: 'a', metric: { ...metric('keys', 'sh k'), kind: 'outcome' as const, better: 'up' as const } }, { text: 'b', metric: { ...metric('tests', 'sh t'), kind: 'output' as const } }])
+    h.setGoals(null, [{ text: 'a', metric: metric('keys', 'bash k') }, { text: 'b', metric: metric('tests', 'bash t') }])
+    expect(h.getDirective()!.goalMetrics).toMatchObject([{ name: 'keys', cmd: 'bash k', kind: 'outcome', better: 'up' }, { name: 'tests', cmd: 'bash t', kind: 'output' }])
+    h.setGoals(null, [{ text: 'a', metric: { ...metric('keys', 'bash k'), kind: 'output' as const } }])
+    expect(h.getDirective()!.goalMetrics![0]).toMatchObject({ kind: 'output', better: 'up' })   // a stated kind still wins
+  })
+  describe('goals-moved: only a move toward the goal on an outside result', () => {
     const fake = mkdtempSync(join(tmpdir(), 'gm-'))
     mkdirSync(join(fake, '.holon'), { recursive: true })
     const now = new Date().toISOString()
     const rows = (name: string, vs: number[]) => vs.map(v => JSON.stringify({ at: now, name, value: v }))
-    writeFileSync(join(fake, '.holon', 'goal-history.jsonl'), [...rows('visits', [0, 0, 1, 1]), ...rows('tests', [5, 6, 7])].join('\n') + '\n')
-    const run = () => execFileSync(process.execPath, [join(__dirname, '../../../scripts/goals-moved.ts')], { env: { ...process.env, HOME: fake }, encoding: 'utf8' }).trim()
-    expect(run()).toBe('3')   // visits 0->1 once, tests twice
-    writeFileSync(join(fake, '.holon', 'directive.json'), JSON.stringify({ goalMetrics: [{ name: 'visits', cmd: 'x' }, { name: 'tests', cmd: 'y', kind: 'output' }] }))
-    expect(run()).toBe('1')
-  })
-  it('goals-moved: a fall to 0 that returns to its old value moved nothing', () => {
-    const fake = mkdtempSync(join(tmpdir(), 'gm-'))
-    mkdirSync(join(fake, '.holon'), { recursive: true })
-    const now = new Date().toISOString()
-    const rows = (name: string, vs: number[]) => vs.map(v => JSON.stringify({ at: now, name, value: v }))
-    const run = (...r: string[][]) => {
+    const run = (metrics: object[], ...r: string[][]) => {
+      writeFileSync(join(fake, '.holon', 'directive.json'), JSON.stringify({ goalMetrics: metrics }))
       writeFileSync(join(fake, '.holon', 'goal-history.jsonl'), r.flat().join('\n') + '\n')
       return execFileSync(process.execPath, [join(__dirname, '../../../scripts/goals-moved.ts')], { env: { ...process.env, HOME: fake }, encoding: 'utf8' }).trim()
     }
-    expect(run(rows('site', [1, 0, 1]))).toBe('0')
-    expect(run(rows('site', [1, 0, 1, 0, 1]))).toBe('0')
-    expect(run(rows('site', [1, 0]))).toBe('1')          // still down: it counts until it returns
-    expect(run(rows('sales', [5, 0, 3]))).toBe('2')      // came back somewhere else: both moved
-    expect(run(rows('site', [0, 1]))).toBe('1')          // a first rise is a move
-    expect(run(rows('a', [1, 0]), rows('b', [2, 3]), rows('a', [1]))).toBe('1')
+    const up = (name: string) => ({ name, cmd: 'x', kind: 'outcome', better: 'up' })
+    it('a rise counts, a fall does not, a service check does not', () => {
+      expect(run([up('visits')], rows('visits', [1, 2]))).toBe('1')
+      expect(run([up('referrals')], rows('referrals', [33.3, 31.1]))).toBe('0')
+      expect(run([{ name: 'page up', cmd: 'x', kind: 'output', better: 'up' }], rows('page up', [0, 1]))).toBe('0')
+      expect(run([{ name: 'page up', cmd: 'x' }], rows('page up', [0, 1]))).toBe('0')   // untagged: safe default
+    })
+    it('needs a direction; better down counts a fall', () => {
+      expect(run([{ name: 'bugs', cmd: 'x', kind: 'outcome' }], rows('bugs', [5, 3]))).toBe('0')
+      expect(run([{ name: 'bugs', cmd: 'x', kind: 'outcome', better: 'down' }], rows('bugs', [5, 3]))).toBe('1')
+      expect(run([{ name: 'bugs', cmd: 'x', kind: 'outcome', better: 'down' }], rows('bugs', [3, 5]))).toBe('0')
+    })
+    it('first reading, repeats, and a dip that returns are not moves', () => {
+      expect(run([up('v')], rows('v', [4]))).toBe('0')
+      expect(run([up('v')], rows('v', [4, 4]))).toBe('0')
+      expect(run([up('v')], rows('v', [33, 31, 32, 33]))).toBe('0')
+      expect(run([up('v')], rows('v', [5, 0, 5]))).toBe('0')
+      expect(run([up('v')], rows('v', [33, 31, 34]))).toBe('1')
+    })
+    it('counts numbers, not moves: one metric with several new bests counts once', () => {
+      expect(run([up('v')], rows('v', [1, 2, 3, 4, 5, 6]))).toBe('1')
+      expect(run([up('v'), up('w')], rows('v', [1, 2, 3]), rows('w', [1, 2]))).toBe('2')
+    })
   })
   it('a kind-only set_goals is saved at once', () => {
     h.setGoals(null, [{ text: 'a', metric: metric('tests', 'echo 1') }])
@@ -389,6 +437,22 @@ describe('back-off', () => {
     await h.measureGoals(t0 + 62 * min, true)
     expect(h.beat(t0 + 72 * min)).toBe(true); await settle()      // the outcome moved: back to 10
     expect(h.beat(t0 + 79 * min)).toBe(false)
+  })
+  it('a number moving against its direction does not reset back-off', async () => {
+    const f = join(home, 'v')
+    writeFileSync(f, '4')
+    h.setGoals(null, [{ text: 'g', metric: { ...metric('moved', `cat ${f}`), better: 'up' as const } }])
+    const t0 = Date.now()
+    h.beat(t0)
+    await h.measureGoals(t0, true)
+    expect(h.beat(t0 + 10 * min)).toBe(true); await settle()     // baseline 4
+    writeFileSync(f, '3')
+    await h.measureGoals(t0 + 11 * min, true)
+    expect(h.beat(t0 + 25 * min)).toBe(false)                       // fell: wait is 20, not 10
+    expect(h.beat(t0 + 31 * min)).toBe(true); await settle()
+    writeFileSync(f, '5')
+    await h.measureGoals(t0 + 62 * min, true)
+    expect(h.beat(t0 + 72 * min)).toBe(true); await settle()      // rose: back to 10
   })
   it('without metrics a merge still resets it, as before', async () => {
     h.setGoals(null, ['plain'])

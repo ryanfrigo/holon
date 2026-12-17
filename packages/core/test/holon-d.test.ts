@@ -19,7 +19,7 @@ describe('model tiers', () => {
     const lead = h.create({ label: 'Lead', cli: 'claude', cwd: home, lead: true })
     const light = h.spawn(lead.id, { label: 'Copy', cli: 'claude', cwd: home, tier: 'light', why: 'test' })
     const std = h.spawn(lead.id, { label: 'Code', cli: 'codex', cwd: home, why: 'test' })
-    expect([lead.model, light.model, std.model]).toEqual(['opus', 'haiku', 'gpt-6-astra'])
+    expect([lead.model, light.model, std.model]).toEqual(['opus', 'haiku', 'gpt-6-luna'])
     ;(h as any).directive = { text: 't', workspace: home, directorId: lead.id, goals: [], deliverables: [], status: 'running', startedAt: '' }
     h.setTreasury({ budgetMin: 100 })
     for (const id of [lead.id, light.id, std.id]) (h as any).nodes.get(id).term.lastChangeAt = Date.now()
@@ -40,11 +40,15 @@ it('a passed "Ask the human" proposal becomes a need in the human inbox', async 
   const co = h.create({ label: 'Co', cli: 'shell', cwd: home })
   ;(h as any).directive = { text: 't', workspace: home, directorId: dir.id, goals: [], deliverables: [], status: 'running', startedAt: '', autopilot: true,
     council: { members: [dir.id, co.id], quorum: 2 }, proposals: [] }
-  const pending = h.propose(dir.id, 'Ask the human for: a Porkbun mailbox ($3/month)', 'needed for the email pilot')
+  await expect(h.propose(dir.id, 'Ask the human for: the /privacy line', 'copy', 1000)).rejects.toThrow(/owner-only class/)
+  await expect(h.propose(dir.id, 'Ask the human for: the /privacy line', 'copy', 1000, { ownerClass: 'identity' })).rejects.toThrow(/notCovered|do not cover/)
+  expect(h.getDirective()!.proposals).toEqual([])
+  const pending = h.propose(dir.id, 'Ask the human for: a Porkbun mailbox ($3/month)', 'needed for the email pilot', 30 * 60_000,
+    { ownerClass: 'money', notCovered: 'no rule lets the org start a new subscription' })
   h.vote(co.id, h.getDirective()!.proposals![0].id, 'yes', 'ok')
   await pending
   const need = h.listEscalations().find(e => e.to === null)
-  expect(need).toMatchObject({ kind: 'need', status: 'open' })
+  expect(need).toMatchObject({ kind: 'need', status: 'open', ownerClass: 'money', notCovered: 'no rule lets the org start a new subscription' })
   expect(need!.message).toContain('Porkbun mailbox')
 })
 
@@ -109,7 +113,10 @@ describe('second opinion', () => {
     expect(() => h.verdict(dir.id, 'rev-x', 'approve', 'x')).toThrow(/no review/)
     const id = reviewer.label.split(' ')[1]
     h.verdict(reviewer.id, id, 'revise', 'rotate, but keep the old key in JWKS for 24h so sessions survive')
-    expect(await pending).toMatchObject({ decision: 'revise' })
+    const v = await pending
+    expect(v).toMatchObject({ decision: 'revise', reviewer: expect.stringMatching(/^codex/) })
+    expect(v.reasoning).toMatch(/^Reviewer: codex/)
+    expect(v.failover).toBeUndefined()
     expect(h.list().some(n => n.id === reviewer.id)).toBe(false)
     expect(h.kbSearch('second opinion JWT', 'decision')).toHaveLength(1)
   })
@@ -130,7 +137,25 @@ it('second opinion fails over when the first reviewer is out of quota', async ()
   const second = h.list().find(n => n.label.startsWith('Reviewer'))!
   expect(second.cli).toBe('opencode')
   h.verdict(second.id, second.label.split(' ')[1], 'approve', 'tests and diff check out')
-  expect(await pending).toMatchObject({ decision: 'approve' })
+  const v = await pending
+  expect(v).toMatchObject({ decision: 'approve', failover: ['codex'], reviewer: expect.stringMatching(/^opencode/) })
+  expect(v.reasoning).toMatch(/^Reviewer: opencode.*FAILOVER: codex could not answer, so this is not a codex verdict\./)
+})
+
+// 2026-12-08: a rule asked for a Codex approve, Codex ran out, and Claude's answer came back with no word of the change.
+it('a second opinion asked of one reviewer alone does not fail over', async () => {
+  const dir = h.create({ label: 'Director', cli: 'shell', cwd: home, lead: true })
+  ;(h as any).directive = { text: 't', workspace: home, directorId: dir.id, goals: [], deliverables: [], status: 'running', startedAt: '' }
+  ;(h as any).clearStartup = async () => {}
+  h.reviewPollMs = 50
+  const pending = h.secondOpinion(dir.id, 'Ship the refund fix?', 'suite green', undefined, [{ cli: 'codex' }])
+  await new Promise(r => setTimeout(r, 300))
+  const first = h.list().find(n => n.label.startsWith('Reviewer'))!
+  await h.type(null, first.id, "printf 'You have hit your usage limit.\\n'")
+  const v = await pending
+  expect(v.decision).toBe('none')
+  expect(v.reasoning).toMatch(/codex unavailable.*you named the reviewer/)
+  expect(h.list().some(n => n.label.startsWith('Reviewer'))).toBe(false)
 })
 
 it('second opinion fails over when the first reviewer is stuck at a permission prompt', async () => {
@@ -177,3 +202,35 @@ it('finishing an unclaimed task records the finisher as its owner', () => {
   expect(h.listTasks('done')[0].owner).toBe('Peer A')
 })
 
+
+describe('second opinion timeout', () => {
+  const setup = () => {
+    const dir = h.create({ label: 'Director', cli: 'shell', cwd: home, lead: true })
+    ;(h as any).openKb(home)
+    ;(h as any).directive = { text: 't', workspace: home, directorId: dir.id, goals: [], deliverables: [], status: 'running', startedAt: '' }
+    ;(h as any).clearStartup = async () => {}
+    h.reviewPollMs = 50
+    return dir
+  }
+
+  it('time the Mac slept does not count against the reviewer', async () => {
+    const dir = setup()
+    const real = Date.now
+    let slept = 0
+    vi.spyOn(Date, 'now').mockImplementation(() => real() + slept)
+    const pending = h.secondOpinion(dir.id, 'Send this mail?', 'draft attached', 20 * 60_000)
+    await new Promise(r => setTimeout(r, 300))
+    slept = 80 * 60_000                                   // the Mac sleeps 80 min, past the 20-min deadline
+    await new Promise(r => setTimeout(r, 300))
+    const reviewer = h.list().find(n => n.label.startsWith('Reviewer'))!
+    expect(reviewer).toBeTruthy()
+    h.verdict(reviewer.id, reviewer.label.split(' ')[1], 'approve', 'the mail is fine')
+    expect(await pending).toMatchObject({ decision: 'approve' })
+  })
+
+  it('an awake reviewer that never answers still times out', async () => {
+    const dir = setup()
+    const result = await h.secondOpinion(dir.id, 'Ship it?', 'tests green', 400)
+    expect(result).toMatchObject({ decision: 'none' })
+  })
+})

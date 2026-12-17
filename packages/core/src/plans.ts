@@ -24,6 +24,21 @@ const claudeVersion = () => (version ??= (() => { try { return execFileSync('cla
 const CLAUDE_CACHE = () => join(rootOf(process.env.HOLON_HOME || join(homedir(), '.holon')), 'claude-plan.json')
 type ClaudeRead = Plan & { retryAfterMs?: number }
 type ClaudeCache = { plan?: Plan; at?: number; retryAt?: number; fails?: number }
+// Week readings from the last hours, so weekPace sees a burst that the week's average hides. They live
+// in their own file: on 2026-12-07 a desktop app built from older code rewrote the cache without them.
+type Trail = { at: number; used: number }[]
+const TRAIL_MS = 6 * 3_600_000
+const trailFile = (file: string) => file + '.trail'
+const readTrail = (file: string): Trail => { try { return JSON.parse(readFileSync(trailFile(file), 'utf8')) } catch { return [] } }
+// Adds the cache's reading, whoever fetched it. A lower reading is a new week: older ones no longer compare.
+function noteTrail(file: string, c: ClaudeCache): void {
+  const used = c.plan?.bars.find(b => b.label === 'week')?.usedPct
+  if (used === undefined || !c.at) return
+  const old = readTrail(file)
+  if (old.some(x => x.at === c.at)) return
+  const trail = old.filter(x => c.at! - x.at < TRAIL_MS && x.used <= used)
+  try { writeFileSync(trailFile(file), JSON.stringify([...trail, { at: c.at, used }])) } catch {}
+}
 
 // Retry-After is seconds or an HTTP date.
 export function retryAfterMs(h: string | null | undefined, at = Date.now()): number | undefined {
@@ -56,7 +71,7 @@ export async function claudePlan(file = CLAUDE_CACHE(), fetchPlan: () => Promise
   const stale = (why: string): Plan => c.plan?.bars.length
     ? { ...c.plan, note: `as of ${new Date(c.at!).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} (${why})` }
     : { provider: 'Claude', bars: [], checkedAt: now(), error: why }
-  if (c.plan?.bars.length && t - (c.at ?? 0) < 5 * 60_000) return c.plan
+  if (c.plan?.bars.length && t - (c.at ?? 0) < 5 * 60_000) { noteTrail(file, c); return c.plan }
   if ((c.retryAt ?? 0) > t) return stale('rate limited; retrying later')
   // One fetcher at a time across processes; a lock older than a minute belongs to a dead process.
   const lock = file + '.lock'
@@ -75,7 +90,11 @@ export async function claudePlan(file = CLAUDE_CACHE(), fetchPlan: () => Promise
     if ((c.retryAt ?? 0) > t) return stale('rate limited; retrying later')
     const p = await fetchPlan()
     const save = (x: ClaudeCache) => { try { writeFileSync(file, JSON.stringify(x)) } catch {} }
-    if (p.bars.length) { save({ plan: p, at: Date.now() }); return p }
+    if (p.bars.length) {
+      const fresh = { plan: p, at: Date.now() }
+      save(fresh); noteTrail(file, fresh)
+      return p
+    }
     // Not signed in is a local keychain read, not a refusal: nothing to back off from, and signing in
     // later must show up on the next look instead of after an hour of "rate limited".
     if (p.error === 'not signed in') return p
@@ -92,7 +111,7 @@ export function claudeKeychain(exec: typeof execFileSync = execFileSync): string
 }
 
 // Unused Claude week close to its reset is lost. Read from the shared cache only, so a heartbeat
-// never fetches: null unless at least 20% is unused and the week resets within 48 hours, and
+// never fetches: null unless at least 20% would be left at the week's rate and it resets within 48 hours, and
 // never while the 5-hour window is nearly spent (more work would only hit that wall).
 export function weekSurplus(file = CLAUDE_CACHE(), t = Date.now()): { unusedPct: number; hoursLeft: number } | null {
   try {
@@ -100,8 +119,36 @@ export function weekSurplus(file = CLAUDE_CACHE(), t = Date.now()): { unusedPct:
     if ((bars.find(b => b.label === '5-hour')?.usedPct ?? 0) >= 90) return null
     const bar = bars.find(b => b.label === 'week')
     const hoursLeft = bar?.resetsAt ? (Date.parse(bar.resetsAt) - t) / 3_600_000 : 0
-    const unusedPct = 100 - (bar?.usedPct ?? 100)
+    // What this week's own rate still spends before the reset is not spare: on 2026-12-13 the beat
+    // called 30% unused with 47 h left, when the week's average would spend 27% of it.
+    const used = bar?.usedPct ?? 100
+    const unusedPct = Math.round(100 - used - used / Math.max(168 - hoursLeft, 1) * hoursLeft)
     return hoursLeft > 0 && hoursLeft <= 48 && unusedPct >= 20 ? { unusedPct, hoursLeft: Math.round(hoursLeft) } : null
+  } catch { return null }
+}
+
+// The week that runs out early stops every org until it resets: 11-15 03Z to 11-17 19Z, after 4.3 of
+// 7 days. At the rate so far, does the Claude week hit 100% before it resets? Cache only, like weekSurplus.
+export function weekPace(file = CLAUDE_CACHE(), t = Date.now()): { usedPct: number; outInH: number; hoursLeft: number } | null {
+  try {
+    const c = JSON.parse(readFileSync(file, 'utf8')) as ClaudeCache
+    const bar = ((c.plan?.bars ?? []) as PlanBar[]).find(b => b.label === 'week')
+    if (!bar?.resetsAt || bar.usedPct >= 100) return null
+    const hoursLeft = (Date.parse(bar.resetsAt) - t) / 3_600_000
+    const elapsed = 168 - hoursLeft
+    if (!(hoursLeft > 0) || elapsed < 12 || bar.usedPct < 30) return null
+    // The faster of the week's average and the last hours: on 2026-12-06 orgs spent 6% an hour
+    // while the average said the week would last.
+    // The newest reading at least an hour old: the oldest kept a burst's rate for up to 6 h after it ended (2026-12-11).
+    // From the first reading at that level: whole percents tick, and a 70 read just before the tick
+    // to 71 made 0.3% an hour look like 1% (2026-12-13, 70% from 19:06Z to 22:30Z).
+    const trail = readTrail(file)
+    let i = trail.findLastIndex(x => (c.at ?? t) - x.at >= 3_600_000)
+    while (i > 0 && trail[i - 1].used === trail[i].used) i--
+    const old = trail[i]
+    const recent = old && bar.usedPct > old.used ? (bar.usedPct - old.used) / (((c.at ?? t) - old.at) / 3_600_000) : 0
+    const outInH = (100 - bar.usedPct) / Math.max(bar.usedPct / elapsed, recent)
+    return outInH < hoursLeft ? { usedPct: bar.usedPct, outInH: Math.round(outInH), hoursLeft: Math.round(hoursLeft) } : null
   } catch { return null }
 }
 

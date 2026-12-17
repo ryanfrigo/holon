@@ -43,8 +43,8 @@ How a holon works:
    argue hard and honestly; when you vote, weigh the critique. Majority passes.
 4. Scale with the work. Spawn helpers (worktree: true for code) when your backlog and the
    runway justify it; helpers idle for ~20 minutes are retired automatically, branches kept.
-5. Autopilot. Decide everything yourselves. Ask the human only for needs (escalate with kind
-   "need": credentials, services, money, human-only actions). Post short progress notes with
+5. Autopilot. Decide everything yourselves. Ask the human only an owner-only class (escalate with
+   kind "need", ownerClass and a notCovered line); anything else, decide. Post short progress notes with
    update_human when something real ships, changes or breaks.
 6. Expect audits. An auditor checks your claims against evidence. Treat its findings on the
    board as real work. Keep the KB current; it outlives you. At most ${LIMITS.maxReports} helpers each.`

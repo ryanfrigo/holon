@@ -9,6 +9,11 @@ export interface KbEntry { path: string; kind: KbKind; title: string; by: string
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'entry'
 
+// Hides the free watch model's old findings: steerable screen text that was saved as lessons until 11-05.
+// Of 148 across six orgs, one was ever read. Also hides the Mac power asks saved as the owner's decisions:
+// 14 across the orgs, most closed by Holon itself. The files stay, and read() still opens them by path.
+const listed = (f: string) => f.endsWith('.md') && !/^(watcher-model-|human-plug-in-the-mac|human-the-mac-is-going-to-sleep)/.test(f)
+
 export class Kb {
   readonly dir: string
 
@@ -34,7 +39,7 @@ export class Kb {
 
   all(): KbEntry[] {
     return KB_KINDS.flatMap(k => readdirSync(join(this.dir, `${k}s`))
-      .filter(f => f.endsWith('.md'))
+      .filter(listed)
       .map(f => parse(`${k}s/${f}`, readFileSync(join(this.dir, `${k}s`, f), 'utf8'))))
   }
 
@@ -55,7 +60,7 @@ export class Kb {
   }
 
   stats() {
-    return Object.fromEntries(KB_KINDS.map(k => [k, readdirSync(join(this.dir, `${k}s`)).filter(f => f.endsWith('.md')).length]))
+    return Object.fromEntries(KB_KINDS.map(k => [k, readdirSync(join(this.dir, `${k}s`)).filter(listed).length]))
   }
 
   lastModified(): number {

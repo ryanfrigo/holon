@@ -71,7 +71,7 @@ export function openAskSummary(asks: HumanAsk[], now = Date.now()): { count: num
   const open = asks.filter(e => e.to === null && e.status === 'open')
     .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts))
   if (!open.length) return null
-  const blocks = open.find(e => e.blocks?.trim())?.blocks?.trim().split('\n')[0].trim()
+  const blocks = open.find(e => e.blocks?.trim() && e.blocks.trim().toLowerCase() !== 'none')?.blocks?.trim().split('\n')[0].trim()
   return { count: open.length, age: askAge(open[0].ts, now), ...(blocks ? { blocks } : {}) }
 }
 
@@ -88,7 +88,7 @@ export function nudgeBody(e: HumanAsk, now = Date.now()): string {
   const q = askHeadline(e).replace(/\s+/g, ' ').trim()
   return [
     q.length > 200 ? q.slice(0, 200) + '…' : q,
-    `Waiting ${askAge(e.ts, now)}.${e.blocks ? ` Blocks: ${e.blocks}.` : ''}`,
+    `Waiting ${askAge(e.ts, now)}.${e.blocks && e.blocks.trim().toLowerCase() !== 'none' ? ` Blocks: ${e.blocks}.` : ''}`,
     e.recommend ? `Recommended: ${e.recommend === 'yes' ? 'Yes' : 'No'}` : '',
   ].filter(Boolean).join('\n')
 }

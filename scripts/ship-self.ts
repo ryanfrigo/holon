@@ -3,7 +3,8 @@
 //   node scripts/ship-self.ts            merge + test here, then restart in a detached process
 //   node scripts/ship-self.ts --restart  restart only (no merge)
 //   add --app to rebuild and reopen the desktop app even when apps/desktop did not change
-// The restart runs detached because the Holon Director's own terminal dies with its daemon. If any
+// The restart runs detached because the Holon Director's own terminal dies with its daemon, unless its
+// org has settings.ptyHost on and the seat survives on the terminal host. If any
 // daemon fails to come back, main is reset to where it was and the daemons restart on the old code.
 // When apps/desktop changed, the app is rebuilt and reopened too, so the owner sees what shipped.
 // The outcome is appended to ~/.holon/ship-self.log; read it after you are restored.
@@ -13,7 +14,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HolonClient } from '../packages/core/src/client.ts'
 import { listProjects, rootOf, socketFor } from '../packages/core/src/projects.ts'
-import { rollingRestart } from '../packages/core/src/ship.ts'
+import { rollingRestart, stopForRestart } from '../packages/core/src/ship.ts'
 
 const REPO = join(import.meta.dirname, '..')
 // The Holon org's own worktree (branch `self`), fast-forwarded to main after a ship: HOLON_SELF if
@@ -48,10 +49,7 @@ async function up(home: string, ms = 30_000) {
 async function restartOne(home: string) {
   const pidFile = join(home, 'daemon.pid')
   const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8').trim()) : 0
-  if (pid) {
-    try { process.kill(pid, 'SIGTERM') } catch {}
-    for (let i = 0; i < 40; i++) { try { process.kill(pid, 0); await sleep(250) } catch { break } }
-  }
+  await stopForRestart(socketFor(home), pid)
   const log = openSync(join(home, 'daemon.log'), 'a')
   spawn(process.env.SHELL || '/bin/zsh', ['-lc', `exec node ${JSON.stringify(join(REPO, 'packages/core/src/daemon.ts'))}`], {
     detached: true, stdio: ['ignore', log, log], env: { ...process.env, HOLON_HOME: home, HOLON_SOCKET: socketFor(home) },
@@ -131,4 +129,4 @@ if (!args.includes('--restart')) {
 const child = spawn(process.execPath, [import.meta.filename, '--detached', prev, ...(args.includes('--app') ? ['--app'] : [])], { detached: true, stdio: 'ignore', cwd: REPO })
 writeFileSync(LOCK, String(child.pid))   // the restart holds the lock until it logs its outcome
 child.unref()
-say('restarting every daemon in a detached process; your terminal will close and come back')
+say('restarting every daemon in a detached process; your terminal will close and come back, unless your org keeps seats on a terminal host')

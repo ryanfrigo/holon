@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { launchFor } from '../src/adapters.ts'
+import { launchFor, withCliDirs, isInstalled } from '../src/adapters.ts'
 
 const home = mkdtempSync(join(tmpdir(), 'holon-'))
 mkdirSync(join(home, 'mcp'))
@@ -30,8 +30,9 @@ it('a codex lead pre-approves the holon MCP tools so reviewers can record a verd
 it('opencode gets its own config with the holon MCP server, and defaults to a free model', async () => {
   const { readFileSync } = await import('node:fs')
   const l = launchFor('opencode', { ...ctx, yolo: true })
-  // OpenCode 2.1.3 dropped --model from the interactive launch: the model is set in the config.
-  expect(l.args).toEqual([])
+  // OpenCode 2.1.3 dropped --model from the interactive launch: the model is set in the config,
+  // and only a private server (--standalone) reads it; the shared service keeps another seat's.
+  expect(l.args).toEqual(['--standalone'])
   const config = JSON.parse(readFileSync(l.env!.OPENCODE_CONFIG, 'utf8'))
   expect(config.model).toBe('opencode/big-pickle')
   expect(config.mcp.holon.environment.HOLON_TERMINAL_ID).toBe('x')
@@ -75,7 +76,12 @@ it('read-only seats can read but not change anything, in every CLI', async () =>
   expect(launchFor('claude', { ...ctx, yolo: true, readOnly: true }).args).not.toContain('--dangerously-skip-permissions')
   expect(launchFor('codex', { ...ctx, yolo: true, readOnly: true }).args).toEqual(expect.arrayContaining(['--sandbox', 'read-only']))
   const oc = launchFor('opencode', { ...ctx, yolo: true, readOnly: true })
-  expect(JSON.parse(readFileSync(oc.env!.OPENCODE_CONFIG, 'utf8')).permission).toMatchObject({ edit: 'deny', bash: 'deny', external_directory: 'deny' })
+  const perm = JSON.parse(readFileSync(oc.env!.OPENCODE_CONFIG, 'utf8')).permission
+  expect(perm).toMatchObject({ edit: 'deny' })
+  // Its org's top-level record and kb, and nothing else outside the workspace: the last match wins.
+  expect(Object.entries(perm.external_directory)).toEqual([['*', 'deny'], [join(ctx.home, '*'), 'allow'], [join(ctx.home, '*', '*'), 'deny'], [join(ctx.home, 'kb', '*'), 'allow'], ['*/.env*', 'deny']])
+  expect(Object.entries(perm.bash)).toEqual([['*', 'deny'], ['git log*', 'allow'], ['git diff*', 'allow'], ['git show*', 'allow'], ['git status*', 'allow'], ['ls*', 'allow'],
+    ['node --test*', 'allow'], ['npm test*', 'allow'], ['npx vitest run*', 'allow'], ['git * --no-index*', 'deny'], ['git * --output*', 'deny'], ['*>*', 'deny']])   // last match wins: the denies come last
 })
 
 it('gemini does not count as free: Google refuses the CLI\'s personal-OAuth free tier', async () => {
@@ -213,10 +219,10 @@ it('gemini starts in a folder of its own, and yolo never reaches a read-only sea
   expect(JSON.parse(readFileSync(join(worker.cwd!, '.gemini', 'settings.json'), 'utf8'))).toEqual({})
 })
 
-it('opencode: a read-only seat denies edits and shell, and yolo does not override that', () => {
+it('opencode: a read-only seat denies edits and all shell but read-only git, and yolo does not override that', () => {
   const l = launchFor('opencode', { ...rootWith(), lead: false, yolo: true, readOnly: true })
   const config = JSON.parse(readFileSync(l.env!.OPENCODE_CONFIG, 'utf8'))
-  expect(config.permission).toMatchObject({ edit: 'deny', bash: 'deny', external_directory: 'deny' })
+  expect(config.permission).toMatchObject({ edit: 'deny', external_directory: { '*': 'deny' }, bash: { '*': 'deny', 'git show*': 'allow', '*>*': 'deny' } })
   expect(config.mcp).toBeUndefined()
 })
 
@@ -227,4 +233,25 @@ it('hermes refuses read-only seats and a missing or empty key file, naming the f
   const empty = join(home, 'empty.key')
   writeFileSync(empty, '\n')
   expect(() => launchFor('hermes', { ...rootWith(), keyFile: empty, yolo: false })).toThrow(`${empty} is empty`)
+})
+
+it('adds CLI install folders that a login shell PATH misses, once, and only when they exist', () => {
+  const u = mkdtempSync(join(tmpdir(), 'holon-home-'))
+  mkdirSync(join(u, '.opencode', 'bin'), { recursive: true })
+  writeFileSync(join(u, '.opencode', 'bin', 'opencode'), '')
+  expect(isInstalled('opencode', '/usr/bin')).toBe(false)
+  const p = withCliDirs('/usr/bin:/bin', u)
+  expect(p).toBe(`${join(u, '.opencode', 'bin')}:/usr/bin:/bin`)   // no ~/.local/bin in this home: not added
+  expect(isInstalled('opencode', p)).toBe(true)
+  expect(withCliDirs(p, u)).toBe(p)
+})
+
+// Needle review 2026-12-11: in Codex's read-only sandbox /usr/bin/git (an xcrun shim) fails on its /tmp cache.
+it.runIf(process.platform === 'darwin')('a read-only codex seat finds the real git first on its PATH', async () => {
+  const { realGitDir } = await import('../src/adapters.ts')
+  const dir = realGitDir()
+  expect(dir).toBeTruthy()
+  expect(dir).not.toBe('/usr/bin')
+  expect(launchFor('codex', { ...ctx, yolo: false, readOnly: true }).env?.PATH?.split(':')[0]).toBe(dir)
+  expect(launchFor('codex', { ...ctx, yolo: false, readOnly: false }).env).toBeUndefined()
 })

@@ -1,20 +1,20 @@
 // A plain-English digest for the human: what the org did lately and what's happening now,
 // written by a free model from the action log and everyone's status line.
-import { execFile } from 'node:child_process'
-import { redact } from './watcher.ts'
+import { PRIVATE_MODEL, runModel } from './watcher.ts'
 
 export const DIGEST_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b:free'
 // When the free pool is out for the day (OpenRouter answers 429), a cheap paid model keeps the owner's
 // digests and drafts coming: about $0.0005 a call.
 export const FALLBACK_MODEL = 'deepseek/deepseek-v4-flash'
 
-// Runs a jev prompt on the free model, then on the fallback; the first usable answer wins.
-export async function ask(prompt: string, input: string, ok: (out: string) => boolean, timeoutMs = 120_000, models = [DIGEST_MODEL, FALLBACK_MODEL]): Promise<string | null> {
+// A private project's digests and drafts run on the owner's own Claude plan and nowhere else.
+export const PRIVATE_MODELS = [PRIVATE_MODEL]
+const OPEN_MODELS = [DIGEST_MODEL, FALLBACK_MODEL]
+
+// Runs a prompt on the free model, then on the fallback; the first usable answer wins.
+export async function ask(prompt: string, input: string, ok: (out: string) => boolean, timeoutMs = 120_000, models = OPEN_MODELS): Promise<string | null> {
   for (const model of models) {
-    const out = await new Promise<string | null>(resolve => {
-      const child = execFile('jev', [prompt], { env: { ...process.env, JEV_MODEL: model }, timeout: timeoutMs, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? null : stdout))
-      child.stdin?.end(redact(input))
-    })
+    const out = await runModel(model, prompt, input, timeoutMs)
     if (out && ok(out)) return out
   }
   return null
@@ -46,9 +46,9 @@ const ASK = 'You brief the owner of a company run by AI agents. From the notes o
   'stuck. Report only what the people and the last minutes show; goals are background, never news. Name departments, not agents. If something is waiting on the owner, make the last bullet start with "Waiting on you:". ' +
   'Bullets only, each starting with "- ".'
 
-export async function summarize(input: string): Promise<string | null> {
+export async function summarize(input: string, models = OPEN_MODELS): Promise<string | null> {
   const bullets = (o: string) => o.split('\n').map(l => l.trim()).filter(l => l.startsWith('- ')).slice(0, 6)
-  const out = await ask(ASK, input, o => bullets(o).length > 0, 90_000)
+  const out = await ask(ASK, input, o => bullets(o).length > 0, 90_000, models)
   return out ? bullets(out).join('\n') : null
 }
 
@@ -56,14 +56,14 @@ const CLARIFY = 'Rewrite the owner\'s message on stdin as a clear brief for the 
   '(no "Title:" prefix). Then 2-5 bullets, each starting with "- ", stating concrete asks in plain words. Keep their intent and ' +
   'their key words; do not add ideas they did not express; drop filler and typos.'
 
-export async function clarify(text: string): Promise<{ title: string; brief: string } | null> {
+export async function clarify(text: string, models = OPEN_MODELS): Promise<{ title: string; brief: string } | null> {
   const parse = (o: string) => {
     const lines = o.split('\n').map(l => l.trim()).filter(Boolean)
     const title = lines.find(l => !l.startsWith('- '))?.replace(/^#+\s*|\*\*/g, '').slice(0, 120)
     const bullets = lines.filter(l => l.startsWith('- ')).slice(0, 5)
     return title && bullets.length ? { title, brief: bullets.join('\n') } : null
   }
-  const out = await ask(CLARIFY, text, o => !!parse(o), 90_000)
+  const out = await ask(CLARIFY, text, o => !!parse(o), 90_000, models)
   return out ? parse(out) : null
 }
 
@@ -78,16 +78,16 @@ const DRAFT_NEW = 'Draft the directive for an AI org that will work on the proje
   'keep HOLON-LOG.md with what was verified, decided and shipped. End with: This directive is ongoing. ' +
   'Output only the directive text.'
 
-async function draft(prompt: string, input: string): Promise<string | null> {
+async function draft(prompt: string, input: string, models = OPEN_MODELS): Promise<string | null> {
   const clean = (o: string) => o.trim().replace(/^```\w*\n?|\n?```$/g, '').trim()
-  const out = await ask(prompt, input, o => clean(o).length >= 80)
+  const out = await ask(prompt, input, o => clean(o).length >= 80, 120_000, models)
   return out ? clean(out) : null
 }
 
-export const draftDirectiveUpdate = (current: string, messages: string[]) =>
-  draft(DRAFT_UPDATE, `CURRENT DIRECTIVE:\n${current}\n\nNEW MESSAGES FROM THE OWNER:\n${messages.map(m => `- ${m}`).join('\n')}`)
+export const draftDirectiveUpdate = (current: string, messages: string[], models = OPEN_MODELS) =>
+  draft(DRAFT_UPDATE, `CURRENT DIRECTIVE:\n${current}\n\nNEW MESSAGES FROM THE OWNER:\n${messages.map(m => `- ${m}`).join('\n')}`, models)
 
-export const draftNewDirective = (projectNotes: string) => draft(DRAFT_NEW, projectNotes)
+export const draftNewDirective = (projectNotes: string, models = OPEN_MODELS) => draft(DRAFT_NEW, projectNotes, models)
 
 const DESIGN = 'Design the departments of an AI org for the directive and project on stdin. Output ONLY a JSON array of 3-7 ' +
   'objects: {"dept": short name, "charter": what it owns and must review (1-2 sentences), "persona": temperament and voice ' +
@@ -96,8 +96,8 @@ const DESIGN = 'Design the departments of an AI org for the directive and projec
   'free-model builder\'s merge}. Fit the departments to this project; do not copy a generic company. Always include "AR" ' +
   '(Agent Resources: audits and reshapes the org).'
 
-export async function draftOrgDesign(input: string): Promise<unknown[] | null> {
+export async function draftOrgDesign(input: string, models = OPEN_MODELS): Promise<unknown[] | null> {
   const parse = (o: string) => { try { const a = JSON.parse(o.slice(o.indexOf('['), o.lastIndexOf(']') + 1)); return Array.isArray(a) && a.length ? a : null } catch { return null } }
-  const out = await ask(DESIGN, input, o => !!parse(o))
+  const out = await ask(DESIGN, input, o => !!parse(o), 120_000, models)
   return out ? parse(out) : null
 }

@@ -21,14 +21,32 @@ const ok = (value: unknown) => ({
   content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }],
 })
 
+// A restarted daemon listens on the same socket: reconnect instead of failing every call for the rest
+// of the lead's session. A seat on the terminal host outlives its daemon, so it can call while the
+// socket is down: wait for the new daemon rather than fail the call.
+async function reconnect() {
+  for (const end = Date.now() + 30_000; ;) {
+    try { return await HolonClient.connect(socket!) } catch (err) {
+      if (Date.now() > end) throw err
+      await new Promise(r => setTimeout(r, 500))
+    }
+  }
+}
+
+// Asking these again changes nothing, so a restart in the middle of one need not reach the lead.
+const REPEATABLE = new Set(['list_reports', 'read_screen', 'wait'])
+
 async function call(method: string, params: Record<string, unknown>) {
-  try {
-    // A restarted daemon listens on the same socket: reconnect instead of failing every call
-    // for the rest of the lead's session.
-    if (client.closed) client = await HolonClient.connect(socket!)
-    return ok(await client.call(method, { ...params, caller }))
-  } catch (err) {
-    return { ...ok(`error: ${(err as Error).message}`), isError: true }
+  for (let again = REPEATABLE.has(method); ; again = false) {
+    try {
+      if (client.closed) client = await reconnect()
+      return ok(await client.call(method, { ...params, caller }))
+    } catch (err) {
+      const cut = /holon daemon disconnected/.test((err as Error).message)
+      if (cut && again) continue
+      const text = cut ? `the Holon daemon restarted during ${method}, which may or may not have taken effect: check, then call it again if needed` : (err as Error).message
+      return { ...ok(`error: ${text}`), isError: true }
+    }
   }
 }
 
@@ -82,12 +100,14 @@ server.registerTool('spawn', {
 }, a => call('spawn', a))
 
 server.registerTool('escalate', {
-  description: 'Ask whoever you report to (your lead, or the human at the top) for something you cannot decide or do alone. Blocks until your lead answers; a question to the human returns at once and the answer is typed into your terminal later. In autopilot the human only takes kind "need": credentials, services, money or human-only actions.',
+  description: 'Ask whoever you report to (your lead, or the human at the top) for something you cannot decide or do alone. Blocks until your lead answers; a question to the human returns at once and the answer is typed into your terminal later. In autopilot the human only takes kind "need" with an owner-only ownerClass and a notCovered line; anything else, decide under your rules.',
   inputSchema: {
     message: z.string().describe('The question or need, answerable from this text alone: for each decision one line saying what yes and no each do, and your recommendation. Long material (exact drafts) goes on one board card named by id, kept current with board_update.'),
     kind: z.enum(['need', 'question']).optional().describe('need: something only the human can provide (credentials, accounts, money, a phone call). Default question.'),
     blocks: z.string().optional().describe('Required for a need to the owner (errors without it): the goal and number this answer unblocks, e.g. "G4 outside builders 0 of 5", or "none" if no goal waits on it. The human sees it on the card and in the daily reminder.'),
     recommend: z.enum(['yes', 'no']).optional().describe('Required for kind need when the ask is yes/no: the answer you would pick. The human can answer from a notification button.'),
+    ownerClass: z.enum(['money', 'new-mail', 'secret', 'delete', 'identity', 'directive', 'owner-access', 'other']).optional().describe('Required for a need to the owner in autopilot: money (spend, prices outside the owner\'s band, charges), new-mail (mail to new people or a new kind of mail), secret (secrets, credentials, accounts), delete (deletes or anything irreversible), identity (identity or legal), directive (directive or goal change), owner-access (an owner account or device). "other" is refused: decide it under your rules.'),
+    notCovered: z.string().optional().describe('Required with ownerClass: one line on why the org\'s own rules (CULTURE.md, KB rulings) do not cover this, naming the rule you checked.'),
     items: z.array(z.string()).optional().describe('A need to the human with several decisions: one string per decision, so the human can answer some now and the rest later. Each answer is typed into your terminal as it comes. Numbered or bulleted lines in message are split the same way when you omit this.'),
     timeoutMs: z.number().int().min(10_000).optional().describe('(lead escalations only) Give up and use your judgment after this long (default 30 min); a later answer is still typed in'),
   },
@@ -119,11 +139,11 @@ server.registerTool('note_message', {
 }, a => call('note_message', a))
 
 server.registerTool('set_goals', {
-  description: "Record the org's goals (top of the org only), numbered G1..Gn in order. Every goal needs a number and a command that measures it: pass {text, metric: {name, cmd}} where cmd is a shell command (run in the workspace, 60s limit) whose last printed number is the value, e.g. visitors, replies, signups, MRR, entities. Heartbeats report each number and its change, and an org whose numbers do not move backs off, however many commits land. A plain string is still accepted but has no number. Metric kind: 'output' counts the org's own work (commits, tests, entities, log freshness); 'outcome' (the default) is something outside the org did (users, replies, payments, visits). Shown at the top of the human's board.",
+  description: "Record the org's goals (top of the org only), numbered G1..Gn in order. Every goal needs a number and a command that measures it: pass {text, metric: {name, cmd}} where cmd is a shell command (run in the workspace, 60s limit) whose last printed number is the value, e.g. visitors, replies, signups, MRR, entities. Heartbeats report each number and its change, and an org whose numbers do not move backs off, however many commits land. A plain string is still accepted but has no number. Metric kind: 'output' counts the org's own work (commits, tests, entities, log freshness); 'outcome' (the default) is something outside the org did (users, replies, payments, visits). Set better: 'up' or 'down' on an outcome so the org's G4 count knows which way is progress; without it a move is not counted. Shown at the top of the human's board.",
   inputSchema: {
     goals: z.array(z.union([z.string(), z.object({
       text: z.string(),
-      metric: z.object({ name: z.string().describe('Short label for the number, e.g. visitors'), cmd: z.string().describe('Shell command; the last number it prints is the value'), kind: z.enum(['outcome', 'output']).optional().describe('outcome (default): a user, customer or market did it. output: counts the org\'s own work') }).optional(),
+      metric: z.object({ name: z.string().describe('Short label for the number, e.g. visitors'), cmd: z.string().describe('Shell command; the last number it prints is the value'), kind: z.enum(['outcome', 'output']).optional().describe('outcome (default): a user, customer or market did it. output: counts the org\'s own work'), better: z.enum(['up', 'down']).optional().describe('Which way is progress for an outcome. Unset: its moves are not counted in the org goal-moved number') }).optional(),
     })])).min(1).max(8),
     proposalId: z.string().optional().describe('Required when the org has a council: the id of the passed proposal'),
   },
@@ -157,6 +177,8 @@ server.registerTool('propose', {
   inputSchema: {
     title: z.string().describe('The decision, stated so yes/no is unambiguous'),
     rationale: z.string().describe('Evidence and expected effect, with paths or numbers others can check'),
+    ownerClass: z.enum(['money', 'new-mail', 'secret', 'delete', 'identity', 'directive', 'owner-access', 'other']).optional().describe('Required for an "Ask the human" proposal in autopilot, as for escalate: the owner-only class. "other" is refused: decide it under your rules.'),
+    notCovered: z.string().optional().describe('Required with ownerClass: one line on why the org\'s own rules (CULTURE.md, KB rulings) do not cover this, naming the rule you checked.'),
     timeoutMs: z.number().int().min(60_000).optional(),
   },
 }, a => call('propose', a))
@@ -211,6 +233,8 @@ server.registerTool('second_opinion', {
     question: z.string().describe('The decision you are about to make, stated plainly'),
     evidence: z.string().optional().describe('What you checked and why you think it is right: paths, commits, numbers'),
     timeoutMs: z.number().int().min(60_000).optional(),
+    only: z.enum(['codex', 'claude']).optional().describe('Take a verdict from this CLI alone. If it cannot answer (out of quota), you get decision "none" and no other reviewer is asked. Without it, the next reviewer takes over and the verdict says so on its first line (Reviewer: ..., FAILOVER: ...).'),
+    report: z.string().optional().describe('The id of the builder whose branch this review reads. A Codex approve (no failover) then clears the Codex merge gate for the exact commit the branch stood at when you asked. Commit first, ask second.'),
   },
 }, a => call('second_opinion', a))
 

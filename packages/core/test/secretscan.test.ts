@@ -94,6 +94,130 @@ describe('scanAdded()', () => {
     expect(res.warnings).toHaveLength(0)
     expect(ms).toBeLessThan(200)
   })
+
+  // One flagged fake key and one harmless lookalike per remaining pattern in secretscan.ts,
+  // every key built at runtime so this file holds no secret-shaped text.
+  const expectFlags = (rule: string, line: string) => {
+    const res = scanAdded(diffOf('src/scan-cases.ts', [line]))
+    expect(res.warnings).toEqual([{ file: 'src/scan-cases.ts', line: 1, rule }])
+  }
+  const expectClean = (line: string) => {
+    const res = scanAdded(diffOf('src/scan-cases.ts', [line]))
+    expect(res.warnings).toEqual([])
+    expect(res.allowed).toEqual([])
+  }
+
+  it('flags an added AWS secret access key value', () => {
+    expectFlags('aws-secret-key', `aws_secret_access_key = "${'A'.repeat(40)}"`)
+  })
+
+  it('does not flag a short AWS placeholder value', () => {
+    expectClean(`aws_secret_access_key = "REDACTED"`)
+  })
+
+  it('flags an added GitHub classic token', () => {
+    expectFlags('github-token', `const t = \`ghp_${'b'.repeat(35)}\``)
+  })
+
+  it('does not flag a short ghp- prefix', () => {
+    expectClean(`const handle = 'ghp-docs'`)
+  })
+
+  it('flags an added GitHub app token', () => {
+    expectFlags('github-token', `const t = 'ghs_${'c'.repeat(35)}'`)
+  })
+
+  it('does not flag a short ghs- prefix', () => {
+    expectClean(`const handle = 'ghs-${'c'.repeat(3)}'`)
+  })
+
+  it('flags an added Slack bot token', () => {
+    expectFlags('slack-token', `const t = 'xoxb-${'d'.repeat(25)}'`)
+  })
+
+  it('does not flag a short xoxb- prefix', () => {
+    expectClean(`const ver = 'xoxb-v1'`)
+  })
+
+  it('flags an added Stripe webhook secret', () => {
+    expectFlags('stripe-webhook-secret', `const s = 'whsec_${'e'.repeat(24)}'`)
+  })
+
+  it('does not flag a bare whsec_ prefix', () => {
+    expectClean(`const prefix = 'whsec_'`)
+  })
+
+  it('flags credentials inside an added URL', () => {
+    expectFlags('url-credentials', ['const url = postgres://', 'ci-runner:s3cr3tp4ss', '@db.internal:5432/app'].join(''))
+  })
+
+  it('does not flag a URL without an inline password', () => {
+    expectClean(`const url = 'postgres://db.internal:5432/app'`)
+  })
+
+  it('flags an added password-style assignment', () => {
+    expectFlags('generic-secret', `const token = '${'a1b2c' + '3d4e5f6g7k9'}'`)
+  })
+
+  it('does not flag a token value with no digits', () => {
+    expectClean(`const token = 'hasnodigitshere'`)
+  })
+
+  it('flags an added AWS access key id', () => {
+    expectFlags('aws-access-key', `const id = 'AKIA${'f'.repeat(16)}'`)
+  })
+
+  it('does not flag prose that mentions the AKIA prefix', () => {
+    expectClean('// real ones start with AKIA or similar')
+  })
+
+  it('flags an added JWT', () => {
+    expectFlags('jwt', `const j = 'eyJ${'h'.repeat(12)}.${'p'.repeat(12)}.${'s'.repeat(12)}'`)
+  })
+
+  it('does not flag a JWT with a too-short first segment', () => {
+    expectClean(`const j = 'eyJ${'h'.repeat(9)}.${'p'.repeat(12)}.${'s'.repeat(12)}'`)
+  })
+
+  it('flags a secret passed on the command line', () => {
+    expectFlags('flag-secret', `deploy --api-key=${'z'.repeat(12)}`)
+  })
+
+  it('does not flag a short --api-key flag value', () => {
+    expectClean('deploy --api-key=abc123')
+  })
+
+  it('flags a secret value inside JSON', () => {
+    expectFlags('json-secret', '{"api_' + 'key": "abcd12345"}')
+  })
+
+  it('does not flag a too-short JSON secret value', () => {
+    expectClean(`{"api_key": "short1"}`)
+  })
+
+  it('flags an x-api-key header carrying a value', () => {
+    expectFlags('header-secret', ['x-api-', 'key: zzz', 'zvalue1234'].join(''))
+  })
+
+  it('does not flag a bare mention of the header name', () => {
+    expectClean('// see the x-api-key')
+  })
+
+  it('flags an added LinkedIn or Google OAuth client secret', () => {
+    expectFlags('provider-key', `const s = 'GOCSPX-${'g'.repeat(20)}'`)
+  })
+
+  it('does not flag a bare GOCSPX- prefix', () => {
+    expectClean(`const prefix = 'GOCSPX-'`)
+  })
+
+  it('flags an uppercase env assignment holding a secret', () => {
+    expectFlags('env-secret', `MY_SERVICE_TOKEN = '${'w'.repeat(12)}'`)
+  })
+
+  it('does not flag an uppercase name that is only read', () => {
+    expectClean('log(MY_SERVICE_TOKEN)')
+  })
 })
 
 describe('the secret scan in the merge flow', () => {

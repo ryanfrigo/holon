@@ -70,3 +70,25 @@ it('reconnects to the daemon after it restarts on the same socket', async () => 
   server = await serve(h, sock)
   expect(await ids()).toEqual([rep.id])
 })
+
+it('escalate carries the owner-only class to the daemon, and the daemon refuses an ask without one', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'holon-'))
+  const sock = join(home, 'holon.sock')
+  h = new Holon({ home, socketPath: sock, mcpEntry: MCP_ENTRY })
+  server = await serve(h, sock)
+  const dir = h.create({ label: 'Director', cli: 'shell', cwd: home })
+  ;(h as any).directive = { text: 't', workspace: home, directorId: dir.id, goals: [], deliverables: [], status: 'running', startedAt: '', autopilot: true }
+  mcp = new Client({ name: 'test', version: '0' })
+  await mcp.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: [MCP_ENTRY],
+    env: { ...process.env as Record<string, string>, HOLON_TERMINAL_ID: dir.id, HOLON_SOCKET: sock },
+  }))
+
+  const refused = await mcp.callTool({ name: 'escalate', arguments: { message: 'Price at $79?', kind: 'need', blocks: 'none', ownerClass: 'other', notCovered: 'x' } })
+  expect(refused.isError).toBe(true)
+  expect(text(refused)).toMatch(/decide it under your rules/)
+
+  await mcp.callTool({ name: 'escalate', arguments: { message: 'Need the live Stripe key', kind: 'need', blocks: 'none', ownerClass: 'secret', notCovered: 'rule 4 covers rotation only' } })
+  expect(h.listEscalations()).toMatchObject([{ to: null, ownerClass: 'secret', notCovered: 'rule 4 covers rotation only' }])
+})

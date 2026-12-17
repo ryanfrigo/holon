@@ -31,6 +31,8 @@ export interface Action {
   args: Record<string, unknown>
 }
 
+export { byDaemon } from '../../../../../packages/core/src/board.ts'
+
 export interface Escalation {
   id: string
   from: string
@@ -118,7 +120,7 @@ export interface Role {
 }
 
 export type FreePool = 'opencode' | 'omniroute' | 'openrouter'
-export interface Department { dept: string; charter: string; persona: string; grade: Grade; gate?: { paths?: string[]; freeBuilders?: boolean } }
+export interface Department { dept: string; charter: string; persona: string; grade: Grade; gate?: { paths?: string[]; freeBuilders?: boolean }; duty?: string; everyMin?: number; at?: string }
 export interface Settings {
   opencodeGo: boolean
   freePools: Record<FreePool, boolean>
@@ -129,6 +131,7 @@ export interface Settings {
   fallbackRetryMin: number
   dailyCapUsd: number
   runWindow: { start: string; end: string } | null
+  privacy?: 'open' | 'strict'
   departments: Department[]
 }
 
@@ -172,3 +175,6 @@ export const holon = {
 
 export const errorText = (err: unknown) =>
   (err as Error).message.replace(/^Error invoking remote method 'holon:call': Error: /, '')
+
+const ACTION_WORDS: Record<string, string> = { type: 'typed', press: 'pressed a key', escalate: 'asked up', answer: 'answered', spawn: 'started a seat', kill: 'closed a seat', merged: 'merged', merge_refused: 'merge refused', update: 'told you', deliver: 'delivered', propose: 'proposed', vote: 'voted', critique: 'critiqued', second_opinion: 'second opinion', verdict: 'verdict', heal: 'unstuck a seat', ask: 'asked', board_post: 'posted a task', board_claim: 'took a task', board_done: 'finished a task', retired: 'closed an idle seat', read_screen: 'read a screen', wait_done: 'waited' }
+export const actionWord = (action: string) => ACTION_WORDS[action] ?? action.replace(/_/g, ' ')

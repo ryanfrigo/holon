@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { claudeKeychain, codexPlan, freePlan, goPlan, opencodeSpend, weekSurplus } from '../src/plans.ts'
+import { claudeKeychain, codexPlan, freePlan, goPlan, opencodeSpend, weekPace, weekSurplus } from '../src/plans.ts'
 
 it('reads Codex limits from the newest session log', () => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-'))
@@ -65,10 +65,42 @@ describe('weekSurplus', () => {
   const t = Date.parse('2026-11-02T19:00:00Z')
   const at = (bars: object[]) => { const f = join(mkdtempSync(join(tmpdir(), 'surplus-')), 'claude-plan.json'); writeFileSync(f, JSON.stringify({ plan: { bars } })); return f }
   const week = { label: 'week', usedPct: 52, resetsAt: '2026-11-03T19:00:00Z' }
-  it('reports unused week close to its reset', () => expect(weekSurplus(at([week]), t)).toEqual({ unusedPct: 48, hoursLeft: 24 }))
+  // 52% in 144 h spends 9% more in the last 24 h: 39% is spare, not 48%.
+  it('reports week left over at its own rate close to its reset', () => expect(weekSurplus(at([week]), t)).toEqual({ unusedPct: 39, hoursLeft: 24 }))
+  // 2026-12-13: 70% in 121 h spends 27% of the 30% in the 47 h left.
+  it('is null when the week\'s own rate spends what is left', () => expect(weekSurplus(at([{ ...week, usedPct: 70, resetsAt: '2026-11-04T18:00:00Z' }]), t)).toBeNull())
   it('is null while the 5-hour window is nearly spent', () => expect(weekSurplus(at([week, { label: '5-hour', usedPct: 95 }]), t)).toBeNull())
   it('is null when the reset is days away or little is left', () => {
     expect(weekSurplus(at([{ ...week, resetsAt: '2026-11-06T19:00:00Z' }]), t)).toBeNull()
     expect(weekSurplus(at([{ ...week, usedPct: 85 }]), t)).toBeNull()
+  })
+})
+
+describe('weekPace', () => {
+  const t = Date.parse('2026-11-13T19:00:00Z')   // 72 h into a week that resets 11-17 19Z
+  const at = (bars: object[]) => { const f = join(mkdtempSync(join(tmpdir(), 'pace-')), 'claude-plan.json'); writeFileSync(f, JSON.stringify({ plan: { bars } })); return f }
+  const week = (usedPct: number, resetsAt = '2026-11-17T19:00:00Z') => ({ label: 'week', usedPct, resetsAt })
+  it('warns when the rate so far spends the week before it resets', () =>
+    expect(weekPace(at([week(60)]), t)).toEqual({ usedPct: 60, outInH: 48, hoursLeft: 96 }))
+  it('is quiet on pace, early in the week, at a low use, once spent, or with no cache', () => {
+    expect(weekPace(at([week(40)]), t)).toBeNull()                              // 40% in 72 h lasts the week
+    expect(weekPace(at([week(35, '2026-11-20T09:00:00Z')]), t)).toBeNull()      // 10 h in
+    expect(weekPace(at([week(25, '2026-11-14T19:00:00Z')]), t)).toBeNull()      // under 30%
+    expect(weekPace(at([week(100)]), t)).toBeNull()
+    expect(weekPace('/nonexistent/claude-plan.json', t)).toBeNull()
+  })
+  it('warns on a burst in the last hours that the week average hides', () => {
+    const f = at([week(40)])
+    writeFileSync(f, JSON.stringify({ plan: { bars: [week(40)] }, at: t }))
+    writeFileSync(f + '.trail', JSON.stringify([{ at: t - 2 * 3_600_000, used: 30 }, { at: t, used: 40 }]))
+    expect(weekPace(f, t)).toEqual({ usedPct: 40, outInH: 12, hoursLeft: 96 })    // 5% an hour
+    writeFileSync(f + '.trail', JSON.stringify([{ at: t - 30 * 60_000, used: 39 }]))
+    expect(weekPace(f, t)).toBeNull()                                                  // under an hour is noise
+    writeFileSync(f + '.trail', JSON.stringify([{ at: t - 5 * 3_600_000, used: 30 }, { at: t - 3_600_000, used: 40 }, { at: t, used: 40 }]))
+    expect(weekPace(f, t)).toBeNull()                                                  // the burst ended an hour ago
+    // A whole-percent tick just after the reading an hour back (2026-12-13): 1% in 4 h, not 1% an hour.
+    writeFileSync(f, JSON.stringify({ plan: { bars: [week(60)] }, at: t }))
+    writeFileSync(f + '.trail', JSON.stringify([{ at: t - 4 * 3_600_000, used: 59 }, { at: t - 3_600_000 - 60_000, used: 59 }, { at: t - 3_600_000 + 60_000, used: 60 }, { at: t, used: 60 }]))
+    expect(weekPace(f, t)).toEqual({ usedPct: 60, outInH: 48, hoursLeft: 96 })        // the week's average, 60% in 72 h
   })
 })

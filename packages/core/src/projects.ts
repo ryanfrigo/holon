@@ -62,5 +62,10 @@ export function claimHome(home: string, pid = process.pid): { ok: true } | { ok:
   return { ok: true }
 }
 
+// True while the daemon named in home's lock is alive.
+export function daemonAlive(home: string): boolean {
+  try { process.kill(Number(readFileSync(join(home, 'daemon.pid'), 'utf8').trim()) || -1, 0); return true } catch { return false }
+}
+
 // The machine-wide Holon home: a project's home is <root>/projects/<slug>, the first project is the root itself.
 export const rootOf = (home: string) => (/\/projects\/[^/]+\/?$/.test(home) ? home.replace(/\/projects\/[^/]+\/?$/, '') : home)

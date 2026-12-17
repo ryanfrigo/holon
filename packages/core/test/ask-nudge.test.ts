@@ -81,13 +81,13 @@ it('openAskSummary: shows the first open ask that has blocks when the oldest lac
     .toEqual({ count: 3, age: '32 days', blocks: 'G4 builders' })
 })
 
-it('a need to the human must say what it blocks; "none" is accepted and not stored', async () => {
+it('a need to the human must say what it blocks; "none" is accepted and stored as none', async () => {
   const dir = h.create({ label: 'Director', cli: 'shell', cwd: home })
   await expect(h.escalate(dir.id, 'Need a token', 1000, 'need')).rejects.toThrow(/Say what this answer unblocks/)
   await expect(h.escalate(dir.id, 'Need a token', 1000, 'need', { blocks: '  ' })).rejects.toThrow(/Say what this answer unblocks/)
   expect(h.listEscalations()).toEqual([])
   await h.escalate(dir.id, 'Need a token', 1000, 'need', { blocks: 'none' })
-  expect(h.listEscalations()[0].blocks).toBeUndefined()
+  expect(h.listEscalations()[0].blocks).toBe('none')
   await h.escalate(dir.id, 'Need a login', 1000, 'need', { blocks: 'G4 outside builders 0 of 5' })
   expect(h.listEscalations()[1]).toMatchObject({ blocks: 'G4 outside builders 0 of 5' })
 })

@@ -24,6 +24,72 @@ describe('the Director runs on Opus', () => {
     expect(h.list()[0]).toMatchObject({ cli: 'claude', model: 'opus', grade: 3 })
   })
 
+  // 2026-12-07 20:33Z to 12-08 19:15Z: one Director sat at "You've hit your Fable limit" and the org stood still.
+  it('walled on its own model (settings.directorModel), it runs on the grade 3 model until that limit resets, then goes back', async () => {
+    h.setSettings({ directorModel: 'fable' })
+    const dir = h.create({ label: 'Director', cli: 'claude', model: 'fable', grade: 3, cwd: home, lead: true })
+    ;(h as any).directive = { directorId: dir.id, status: 'running' }
+    vi.spyOn(Terminal.prototype, 'type').mockImplementation(async () => {})
+    vi.spyOn(Terminal.prototype, 'waitQuiet').mockResolvedValue(undefined as never)
+    const info = () => (h as any).nodes.get(dir.id).info
+    const session = info().sessionId
+    const until = Date.now() + 3_600_000
+    expect(await (h as any).directorOffModel(dir.id, until, 'Director is out of model quota')).toBe(true)
+    expect(info()).toMatchObject({ cli: 'claude', model: 'opus', grade: 3, modelFrom: 'fable', modelBackAt: until, sessionId: session })
+    expect((h as any).quotaOutUntil.claude ?? 0).toBe(0)   // the pool stays open: only that model is out
+    expect(h.paused).toBeFalsy()
+    // On the grade 3 model a wall is the old case: it waits.
+    expect(await (h as any).directorOffModel(dir.id, until, 'Opus limit reached')).toBe(false)
+    vi.spyOn(Terminal.prototype, 'state', 'get').mockReturnValue('quiet' as never)
+    await h.regrade(until - 60_000)
+    expect(info().model).toBe('opus')
+    await h.regrade(until + 1000)
+    expect(info()).toMatchObject({ model: 'fable', grade: 3, sessionId: session })
+    expect(info().modelFrom).toBeUndefined()
+    expect(h.recentActions().map(a => a.action).filter(a => a.startsWith('director_model'))).toEqual(['director_model_fallback', 'director_model_restore'])
+  })
+
+  // An org, 2026-12-10: the owner set directorModel opus while its Director still ran on Fable.
+  // A Fable wall then failed the "own model" test, marked the whole Claude pool out and could pause the org.
+  it('walled on a model that is not its own any more, it moves to the grade 3 model and stays there', async () => {
+    h.setSettings({ directorModel: 'opus' })
+    const dir = h.create({ label: 'Director', cli: 'claude', model: 'fable', grade: 3, cwd: home, lead: true })
+    ;(h as any).directive = { directorId: dir.id, status: 'running' }
+    vi.spyOn(Terminal.prototype, 'type').mockImplementation(async () => {})
+    vi.spyOn(Terminal.prototype, 'waitQuiet').mockResolvedValue(undefined as never)
+    const info = () => (h as any).nodes.get(dir.id).info
+    const until = Date.now() + 3_600_000
+    expect(await (h as any).directorOffModel(dir.id, until, 'Director is out of model quota')).toBe(true)
+    expect(info()).toMatchObject({ cli: 'claude', model: 'opus', grade: 3, modelFrom: 'fable' })
+    expect((h as any).quotaOutUntil.claude ?? 0).toBe(0)
+    vi.spyOn(Terminal.prototype, 'state', 'get').mockReturnValue('quiet' as never)
+    await h.regrade(until + 1000)
+    expect(info()).toMatchObject({ model: 'opus', grade: 3 })   // the owner chose opus: no way back to fable
+    expect(info().modelFrom).toBeUndefined()
+  })
+
+  it('a daemon restart leaves a Director that is off its own model where it is, until the limit is due back', async () => {
+    h.setSettings({ directorModel: 'fable' })
+    const dir = h.create({ label: 'Director', cli: 'claude', cwd: home, lead: true })
+    h.shutdown()
+    const file = join(home, 'org.json')
+    const set = (extra: object) => writeFileSync(file, JSON.stringify([{ ...JSON.parse(readFileSync(file, 'utf8'))[0], model: 'opus', ...extra }]))
+    directive(dir.id)
+    vi.spyOn(Terminal.prototype, 'type').mockImplementation(async () => {})
+    vi.spyOn(Terminal.prototype, 'waitQuiet').mockResolvedValue(undefined as never)
+    set({ modelFrom: 'fable', modelBackAt: Date.now() + 3_600_000 })
+    h = fresh()
+    await h.restore()
+    expect(h.list()[0]).toMatchObject({ model: 'opus' })
+    expect((h as any).nodes.get(dir.id).info.modelFrom).toBe('fable')   // still known, so regrade can put it back
+    h.shutdown()
+    set({ modelFrom: 'fable', modelBackAt: Date.now() - 1000 })
+    h = fresh()
+    await h.restore()
+    expect(h.list()[0]).toMatchObject({ model: 'fable' })
+    expect((h as any).nodes.get(dir.id).info.modelFrom).toBeUndefined()
+  })
+
   it('a Director a fallback moved to another vendor, even one that exited, comes back on Claude Opus', async () => {
     const dir = h.create({ label: 'Director', cli: 'opencode', model: 'opencode-go/kimi-k3', tier: 'heavy', cwd: home, lead: true })
     const head = h.create({ label: 'Eng', cli: 'shell', cwd: home, parentId: dir.id })

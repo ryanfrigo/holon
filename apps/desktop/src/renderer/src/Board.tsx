@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { describe } from './App.tsx'
 import { Num } from './Num.tsx'
 import { press } from './press.ts'
-import { askAge, askPreamble, DAY } from '../../../../../packages/core/src/asks.ts'
+import { idleSeats } from '../../../../../packages/core/src/board.ts'
+import { askAge, askPreamble, DAY, nudgeButtons } from '../../../../../packages/core/src/asks.ts'
 import { errorText, holon, type Action, type Deliverable, type Directive, type Escalation, type Node } from './holon.ts'
 
 const STATE_LABEL = { running: 'working', quiet: 'idle', exited: 'exited', paused: 'paused' } as const
@@ -33,16 +34,16 @@ export function Board({ nodes, actions, escalations, directive, labels, onOpen }
   return (
     <div className="board">
       {directive && <DirectiveBar directive={directive} directorAlive={nodes.some(n => n.id === directive.directorId && n.state !== 'paused')} paused={nodes.some(n => n.state === 'paused')} />}
-      {directive && <Now directive={directive} nodes={nodes} actions={actions} asks={escalations.filter(e => e.to === null && e.status === 'open').length} />}
-      {directive?.drafts?.filter(d => d.status === 'pending').map(d => <DraftCard key={d.id} draft={d} current={directive.text} />)}
-      {directive?.messages?.length ? <Messages messages={directive.messages} /> : null}
-
       {open.length > 0 && (
         <section className="inbox">
           <h2>{directive?.autopilot ? 'The org needs' : 'Needs you'}</h2>
           {open.map(e => <InboxCard key={e.id} esc={e} from={labels.get(e.from) ?? e.from} />)}
         </section>
       )}
+
+      {directive && <Now directive={directive} nodes={nodes} actions={actions} asks={escalations.filter(e => e.to === null && e.status === 'open').length} />}
+      {directive?.drafts?.filter(d => d.status === 'pending').map(d => <DraftCard key={d.id} draft={d} current={directive.text} />)}
+      {directive?.messages?.length ? <Messages messages={directive.messages} /> : null}
 
       {updates.length > 0 && (
         <section className="updates">
@@ -76,7 +77,7 @@ export function Board({ nodes, actions, escalations, directive, labels, onOpen }
       )}
 
       <section className="chart">
-        <h2>Org · <Num value={count('running')} /> working · <Num value={count('quiet')} /> idle</h2>
+        <h2>Org · <Num value={count('running')} /> working · <Num value={idleSeats(nodes)} /> idle</h2>
         {roots.length === 0 && (
           <div className="welcome">
             <h3>Holon runs a small company of AI agents for you.</h3>
@@ -398,12 +399,13 @@ function AskCard({ id }: { id: string }) {
 }
 
 // One decision of a multi-item ask: Yes / No or a typed answer. It goes to the asking seat at once.
-function AskItemRow({ id, index, item, compact }: { id: string; index: number; item: { text: string; answer?: string }; compact: boolean }) {
+type Call = (method: string, params?: Record<string, unknown>) => Promise<unknown>
+function AskItemRow({ id, index, item, compact, call }: { id: string; index: number; item: { text: string; answer?: string }; compact: boolean; call: Call }) {
   const [text, setText] = useState('')
   const [error, setError] = useState('')
   const send = async (answer: string) => {
     if (!answer.trim()) return
-    try { await holon.call('answer_item', { id, index, text: answer }) } catch (err) { setError(errorText(err)) }
+    try { await call('answer_item', { id, index, text: answer }) } catch (err) { setError(errorText(err)) }
   }
   return (
     <li className={`ask-item ${item.answer !== undefined ? 'done' : ''}`}>
@@ -422,33 +424,40 @@ function AskItemRow({ id, index, item, compact }: { id: string; index: number; i
   )
 }
 
-export function InboxCard({ esc, from, compact = false }: { esc: Escalation; from: string; compact?: boolean }) {
+// call: answers into another project's daemon (the All projects page); default is the open project.
+export function InboxCard({ esc, from, compact = false, call = holon.call }: { esc: Escalation; from: string; compact?: boolean; call?: Call }) {
   const [text, setText] = useState('')
   const [error, setError] = useState('')
+  const [full, setFull] = useState(false)
   const input = useRef<HTMLInputElement>(null)
   useEffect(() => setError(''), [text])
   // autoFocus would scroll the Board to the input as it opens; focus without scrolling.
   useEffect(() => { if (!compact) input.current?.focus({ preventScroll: true }) }, [compact])
-  async function send(e: React.FormEvent) {
-    e.preventDefault()
-    try { await holon.call('answer', { id: esc.id, text }) } catch (err) { setError(errorText(err)) }
+  async function answer(answer: string) {
+    try { await call('answer', { id: esc.id, text: answer }) } catch (err) { setError(errorText(err)) }
   }
+  const send = (e: React.FormEvent) => { e.preventDefault(); void answer(text) }
+  // The same buttons, in the same order, as the notification: the recommended answer first and starred.
+  const quick = compact ? [] : nudgeButtons(esc)
   return (
     <form className={`inbox-card ${compact ? 'compact' : ''}`} onSubmit={send}>
       <div className="eyebrow">{esc.kind === 'need' ? 'Need' : 'Question'} from {from} · {new Date(esc.ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</div>
       <div className="ask-meta">
         <span className={Date.now() - Date.parse(esc.ts) >= DAY ? 'age stale' : 'age'}>{askAge(esc.ts)}</span>
-        {esc.blocks && <span className="blocks">blocks: {esc.blocks}</span>}
+        {esc.blocks && esc.blocks.trim().toLowerCase() !== 'none' && <span className="blocks">blocks: {esc.blocks}</span>}
         {esc.recommend && <span className="recommend">recommended: {esc.recommend}</span>}
       </div>
-      {(() => { const q = esc.items ? askPreamble(esc.message) : esc.message; return q ? <p title={esc.message}>{compact && q.length > 220 ? q.slice(0, 220) + '…' : q}</p> : null })()}
+      {(() => { const q = esc.items ? askPreamble(esc.message) : esc.message; const cut = compact && !full && q.length > 220; return q ? <p title={esc.message}>{cut ? q.slice(0, 220) + '…' : q}{cut && <> <button type="button" className="link" onClick={() => setFull(true)}>show all</button></>}</p> : null })()}
       {esc.items && (
         <>
           <p className="muted">{esc.items.filter(i => i.answer !== undefined).length} of {esc.items.length} answered. Each answer reaches {from} as soon as you give it.</p>
-          <ol className="ask-items">{esc.items.map((item, i) => <AskItemRow key={i} id={esc.id} index={i} item={item} compact={compact} />)}</ol>
+          <ol className="ask-items">{esc.items.map((item, i) => <AskItemRow key={i} id={esc.id} index={i} item={item} compact={compact} call={call} />)}</ol>
         </>
       )}
       {!compact && [...new Set(esc.message.match(/\bt-[0-9a-f]{4}\b/g) ?? [])].map(id => <AskCard key={id} id={id} />)}
+      {quick.length > 0 && <div className="answer-row quick">
+        {quick.map(b => <button key={b.answer} type="button" className={b.text.startsWith('★') ? 'recommended' : ''} onClick={() => void answer(b.answer)}>{b.text}</button>)}
+      </div>}
       {!esc.items && <div className="answer-row">
         <input ref={input} placeholder={compact ? 'Answer…' : 'Your answer'} value={text} onChange={e => setText(e.target.value)} />
         <button type="submit" disabled={!text.trim()}>Answer</button>
@@ -473,11 +482,11 @@ function Now({ directive, nodes, actions, asks }: { directive: Directive; nodes:
     <section className="now">
       <div className="pulse">
         <div><b><Num value={working} /></b><span>working</span></div>
-        <div><b><Num value={agents.length - working} /></b><span>idle</span></div>
+        <div><b><Num value={idleSeats(nodes)} /></b><span>idle</span></div>
         <div title="Agents on free models (G0)"><b><Num value={agents.length ? (free / agents.length) * 100 : 0} format={n => `${Math.round(n)}%`} /></b><span>free labour</span></div>
         <div><b><Num value={merges} /></b><span>merges today</span></div>
         <div className={asks ? 'hot' : ''}><b><Num value={asks} /></b><span>waiting on you</span></div>
-        {t && <div><b><Num value={t.budgetMin + t.earnedMin - t.spentMin} /></b><span>runway min</span></div>}
+        {t && <div title="Agent-minutes left for paid seats. Free (G0) seats use none."><b><Num value={t.budgetMin + t.earnedMin - t.spentMin} /></b><span>runway min</span></div>}
       </div>
       <div className="digest">
         <div className="digest-head">

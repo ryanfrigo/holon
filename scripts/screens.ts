@@ -47,5 +47,8 @@ try {
   }
 }
 const files = readdirSync(out).filter(f => f.endsWith('.png')).sort()
+// The goal "hours since last screens run" reads this file: only a finished run on the real orgs counts,
+// not a run killed halfway (its folder still looks new) or a stranger's --fresh run on an empty home.
+if (!fresh) writeFileSync(join(rootOf(process.env.HOLON_HOME || join(homedir(), '.holon')), 'shots', 'last-full-run'), `${out}\n`)
 console.log(`${files.length} screenshots in ${out}`)
 for (const f of files) console.log(`  ${join(out, f)}`)

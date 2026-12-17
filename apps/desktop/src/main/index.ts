@@ -63,7 +63,7 @@ async function captureAll(win: BrowserWindow, dir: string, ensureProject: () => 
   await settle()
   // A stranger's first run (screens.ts --fresh) gets a project and a seeded multi-item ask, then a reload to show them.
   if (await ensureProject()) {
-    const loaded = new Promise(r => win.webContents.once('did-finish-load', r))
+    const loaded = new Promise<void>(r => win.webContents.once('did-finish-load', () => r()))
     win.webContents.reload()
     await loaded
     await settle()
@@ -99,6 +99,7 @@ async function captureAll(win: BrowserWindow, dir: string, ensureProject: () => 
     await save('new-terminal')
     await js(`document.querySelector('details.new-terminal select').size = 0`)
     await js(`document.querySelector('.usage-panel')?.scrollIntoView()`)
+    await settle()   // without a frame after the scroll, this captured the Board above it
     await save('plan-panel')
     if (await js(`!!document.querySelector('.ask-items')`)) {
       await js(`document.querySelector('details.new-terminal').open = false`)
@@ -207,6 +208,8 @@ app.whenReady().then(async () => {
       '4. Open sign-ups to the waitlist first?', '5. Add a free tier?', '6. Announce on Hacker News?', '7. Hire a part-time support person?'].join('\n') })
     const [ask] = await c.call('escalations') as { id: string }[]
     await c.call('answer_item', { id: ask.id, index: 1, text: 'no' })
+    // A one-question ask with a recommendation, so the card's Yes and No buttons have something to show.
+    await c.call('escalate', { caller: seat.id, kind: 'question', recommend: 'yes', message: 'Phone-first kit, one yes/no. You phone 5 shops yourself this week. YES: make the calls. NO: email stays the only channel. Recommendation: YES.' })
     return true
   }
   // Every project's daemon comes up with the app, so asks and updates reach you from all of them.

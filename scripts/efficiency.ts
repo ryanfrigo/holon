@@ -25,14 +25,22 @@ const opencode = (await opencodeSessions(sinceMs)).filter(s => s.start < untilMs
 const rows = []
 for (const p of listProjects(rootOf(process.env.HOLON_HOME || join(homedir(), '.holon')))) {
   if (!p.workspace) continue
-  const ws = mangle(p.workspace), wt = mangle(join(p.home, 'worktrees')) + '-'
-  const dirs = (existsSync(root) ? readdirSync(root) : []).filter(d => d === ws || d.startsWith(wt))
+  // The directive can move an org to another checkout after the project was added; its seats run there.
+  let moved: string | undefined
+  try { moved = JSON.parse(readFileSync(join(p.home, 'directive.json'), 'utf8'))?.workspace } catch {}
+  const spaces = [...new Set([p.workspace, moved].filter((w): w is string => !!w))]
+  const ws = new Set(spaces.map(mangle)), wt = mangle(join(p.home, 'worktrees')) + '-'
+  const dirs = (existsSync(root) ? readdirSync(root) : []).filter(d => ws.has(d) || d.startsWith(wt))
   let read = 0, out = 0, turns = 0
   for (const d of dirs) for (const f of readdirSync(join(root, d))) {
     const file = join(root, d, f)
     if (!f.endsWith('.jsonl') || statSync(file).mtimeMs < Date.parse(since)) continue
+    const text = readFileSync(file, 'utf8')
+    // The workspace folder also holds the owner's own sessions; a Holon seat there calls Holon tools or gets [holon] beats.
+    // On 11-22 one such session was 105M of the 109M re-read charged to an org.
+    if (!d.startsWith(wt) && !text.includes('mcp__holon__') && !text.includes('[holon]')) continue
     const seen = new Set<string>()
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
+    for (const line of text.split('\n')) {
       if (!line.includes('"usage"')) continue
       let j: any
       try { j = JSON.parse(line) } catch { continue }
@@ -45,7 +53,7 @@ for (const p of listProjects(rootOf(process.env.HOLON_HOME || join(homedir(), '.
       turns++
     }
   }
-  const matches = (cwd: string) => cwd === p.workspace || cwd.startsWith(join(p.home, 'worktrees') + sep)
+  const matches = (cwd: string) => spaces.includes(cwd) || cwd.startsWith(join(p.home, 'worktrees') + sep)
   let codexOc = 0
   for (const s of codex) if (matches(s.cwd)) {
     const u = codexUsage(s.file, p.home)

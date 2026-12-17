@@ -33,6 +33,7 @@ export interface Department {
   gate?: Gate
   duty?: string     // a standing job the head is nudged to do on a schedule
   everyMin?: number
+  at?: string       // 'HH:MM' local: the duty runs once a day at this time instead of every everyMin
 }
 
 export interface Settings {
@@ -40,6 +41,7 @@ export interface Settings {
   freePools: Record<FreePool, boolean>
   gradeModels: { claude: Record<Exclude<Grade, 0>, string>; codex: Record<Exclude<Grade, 0>, string> }
   claudeEffort: string           // --effort for every Claude seat: low, medium, high, xhigh or max
+  directorModel?: string         // Claude model for the Director alone (e.g. 'fable'); unset: the grade 3 model
   freeFirst: boolean             // builders run free (G0) unless their lead says why not
   directiveApproval: boolean     // the Director's directive rewrites wait for the owner's approve/reject
   quotaFallback: boolean         // drop a role one grade when its vendor is out of quota
@@ -50,12 +52,21 @@ export interface Settings {
   runWindow: RunWindow | null    // local hours the org may run; null = any time
   needleReview: boolean          // once a day a read-only reviewer from another model family checks the last 24h of landed commits against the goals
   needleReviewAt: string | null  // 'HH:MM' local time of day for it; null = 24h after the last one
+  ptyHost: boolean               // seats run on a terminal host process, so a daemon restart leaves them running
+  codexReviewOnly: boolean       // Codex seats only review (second opinions, the needle review): its quota is the review gate, and one Codex builder took 40% of it in two days
+  codexGateAny: boolean          // the codexGate paths clear on an approve of the exact commit from any second-opinion reviewer: an org that will not wait for Codex quota
+  codexGate: string[]            // path patterns whose branches merge only after a Codex approve of that exact commit (second_opinion with report); [] = no such gate
+  // 'strict': nothing about this project reaches a free or third-party model. Every seat runs on the
+  // owner's own Claude or Codex plan, and the daemon's own model calls (digest, drafts, watcher) run
+  // on Claude. Free pools, free first and OpenCode Go are forced off.
+  privacy: 'open' | 'strict'
   departments: Department[]
 }
 
 export interface RunWindow { start: string; end: string }   // 'HH:MM', local; end before start runs overnight
 
 const minutes = (hhmm: string) => { const [h, m] = hhmm.split(':').map(Number); return h * 60 + m }
+const validPattern = (p: string) => { try { new RegExp(p, 'i'); return p.trim().length > 0 } catch { return false } }
 const validTime = (t: unknown) => typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(t)
 
 export function inWindow(w: RunWindow | null, at: number) {
@@ -112,7 +123,7 @@ export const DEFAULT_SETTINGS: Settings = {
   opencodeGo: false,
   // Other pools need separate credentials.
   freePools: { opencode: true, omniroute: false, openrouter: false },
-  gradeModels: { claude: { 1: 'haiku', 2: 'sonnet', 3: 'opus' }, codex: { 1: 'gpt-6-luna', 2: 'gpt-6-luna', 3: 'gpt-6-astra' } },
+  gradeModels: { claude: { 1: 'haiku', 2: 'sonnet', 3: 'opus' }, codex: { 1: 'gpt-6-luna', 2: 'gpt-6-luna', 3: 'gpt-6-luna' } },
   claudeEffort: 'medium',
   freeFirst: true,
   directiveApproval: true,
@@ -124,8 +135,21 @@ export const DEFAULT_SETTINGS: Settings = {
   runWindow: null,
   needleReview: true,
   needleReviewAt: null,
+  ptyHost: false,
+  codexReviewOnly: false,
+  codexGateAny: false,
+  codexGate: [],
+  privacy: 'open',
   departments: DEPARTMENTS,
 }
+
+// The CLIs a private project may put a seat on: the owner's own first-party plans, and a plain shell.
+export const PRIVATE_CLIS: Cli[] = ['claude', 'codex', 'shell']
+export const isPrivate = (s: Settings) => s.privacy === 'strict'
+export const PRIVACY_NOTE = `Privacy (a hard rule of this project): nothing about it reaches a free or third-party model. ` +
+  `Every seat runs on the owner's own Claude or Codex plan; there are no free (G0) builders, so hand execution to the cheapest ` +
+  `grade that can do it (grade 1, or 2 for subtle work). Never paste code, data, customer or business facts into any other model, ` +
+  `chat site or AI tool (no jev, no OpenRouter, no free tier of anything), and never spawn cli opencode, gemini or hermes.`
 
 const file = (home: string) => join(home, 'settings.json')
 
@@ -146,6 +170,7 @@ export function mergeSettings(base: Settings, patch: Partial<Settings>): Setting
   if (patch.gradeModels?.claude) Object.assign(s.gradeModels.claude, patch.gradeModels.claude)
   if (patch.gradeModels?.codex) Object.assign(s.gradeModels.codex, patch.gradeModels.codex)
   if (typeof patch.claudeEffort === 'string' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(patch.claudeEffort)) s.claudeEffort = patch.claudeEffort
+  if (typeof patch.directorModel === 'string') { if (patch.directorModel.trim()) s.directorModel = patch.directorModel.trim(); else delete s.directorModel }
   if (typeof patch.quotaFallback === 'boolean') s.quotaFallback = patch.quotaFallback
   if (typeof patch.freeFirst === 'boolean') s.freeFirst = patch.freeFirst
   if (typeof patch.directiveApproval === 'boolean') s.directiveApproval = patch.directiveApproval
@@ -158,8 +183,29 @@ export function mergeSettings(base: Settings, patch: Partial<Settings>): Setting
   if (typeof patch.needleReview === 'boolean') s.needleReview = patch.needleReview
   if (patch.needleReviewAt === null) s.needleReviewAt = null
   else if (validTime(patch.needleReviewAt)) s.needleReviewAt = patch.needleReviewAt!
-  if (Array.isArray(patch.departments)) s.departments = patch.departments.map(d => ({ ...d, grade: clampGrade(d.grade) }))
+  if (typeof patch.ptyHost === 'boolean') s.ptyHost = patch.ptyHost
+  if (typeof patch.codexReviewOnly === 'boolean') s.codexReviewOnly = patch.codexReviewOnly
+  if (typeof patch.codexGateAny === 'boolean') s.codexGateAny = patch.codexGateAny
+  if (Array.isArray(patch.codexGate)) s.codexGate = patch.codexGate.filter(p => typeof p === 'string' && validPattern(p))
+  if (patch.privacy === 'open' || patch.privacy === 'strict') s.privacy = patch.privacy
+  if (Array.isArray(patch.departments)) s.departments = patch.departments.map(d => {
+    const { at, ...rest } = d
+    return { ...rest, grade: clampGrade(d.grade), ...(validTime(at) ? { at } : {}) }
+  })
+  // Strict wins over every switch that could send work to a free or third-party model.
+  if (s.privacy === 'strict') { s.freePools = { opencode: false, omniroute: false, openrouter: false }; s.freeFirst = false; s.opencodeGo = false }
   return s
+}
+
+// When a department's standing duty is next due after `last` (epoch ms): once a day at `at`, or every everyMin.
+export function dutyDue(d: Department, last: number, now: number): boolean {
+  if (!d.duty) return false
+  if (d.at && validTime(d.at)) {
+    const t = new Date(now), [h, m] = d.at.split(':').map(Number)
+    const slot = new Date(t.getFullYear(), t.getMonth(), t.getDate(), h, m).getTime()
+    return now >= slot && last < slot
+  }
+  return !!d.everyMin && now - last >= d.everyMin * 60_000
 }
 
 export const clampGrade = (g: unknown): Grade => (GRADES.includes(Number(g) as Grade) ? Number(g) as Grade : 2)
@@ -176,6 +222,12 @@ export function opencodeModels(s: Settings): string[] {
   return [...new Set([...free, ...(s.opencodeGo ? Object.values(OPENCODE_TIER_MODELS) : []), ...(s.freePools.opencode ? [DEFAULT_FREE_MODEL] : [])])]
 }
 export const modelProvider = (m: string | undefined) => (m ?? DEFAULT_FREE_MODEL).split('/')[0]!
+
+// The Director's seat: the heavy grade, on the owner's chosen Claude model when one is set.
+export function directorPlace(cli: Cli, s: Settings) {
+  const p = place(3, cli, s)
+  return p.cli === 'claude' && s.directorModel ? { ...p, model: s.directorModel } : p
+}
 
 export function place(grade: Grade, cli: Cli, s: Settings, turn = 0, out: (provider: string) => boolean = () => false): { cli: Cli; tier: Tier; model: string | undefined; grade: Grade } {
   if (grade === 0) {
@@ -200,6 +252,14 @@ export function gatesFor(files: string[], authorGrade: Grade, depts: Department[
     if (d.gate?.freeBuilders && authorGrade === 0) return true
     return (d.gate?.paths ?? []).some(p => { const re = new RegExp(p, 'i'); return files.some(f => re.test(f)) })
   }).map(d => d.dept)
+}
+
+// The name the Codex gate holds in the approvals record, beside the department names.
+export const CODEX_GATE = 'Codex'
+
+// True when a branch touches a path that needs a Codex approve (settings.codexGate).
+export function needsCodex(files: string[], patterns: string[]): boolean {
+  return patterns.some(p => { const re = new RegExp(p, 'i'); return files.some(f => re.test(f)) })
 }
 
 // What every role is told about who it is: the culture, its charter and its persona.

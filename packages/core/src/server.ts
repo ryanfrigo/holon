@@ -25,6 +25,7 @@ function methods(h: Holon): Record<string, (p: Params) => unknown> {
     system_resume: p => h.systemResume(Number(p.sleptMs) || 0),
     merging: () => h.merging(),
     busy_seats: () => h.busySeats(),
+    restart_daemon: () => h.requestRestart(),
     paused_seats: () => h.pausedSeats(),
     summary: () => h.summary(),
     list_reports: p => h.listReports(caller(p)),
@@ -32,7 +33,7 @@ function methods(h: Holon): Record<string, (p: Params) => unknown> {
     type: p => h.type(caller(p), p.id, p.text, p.submit),
     press: p => h.press(caller(p), p.id, p.key),
     wait: p => h.wait(caller(p), p.id, p.quietMs, p.timeoutMs),
-    escalate: p => h.escalate(caller(p), p.message, p.timeoutMs, p.kind, { blocks: p.blocks, recommend: p.recommend, items: p.items }),
+    escalate: p => h.escalate(caller(p), p.message, p.timeoutMs, p.kind, { blocks: p.blocks, recommend: p.recommend, items: p.items, ownerClass: p.ownerClass, notCovered: p.notCovered }),
     update_human: p => h.update(caller(p), p.text),
     set_autopilot: p => h.setAutopilot(!!p.on),
     answer: p => h.answer(caller(p), p.id, p.text),
@@ -54,7 +55,7 @@ function methods(h: Holon): Record<string, (p: Params) => unknown> {
     trace_dir: () => h.traceDir(),
     usage: () => h.refreshUsage(),
     heal: p => h.heal(Date.now(), p.useModel !== false),
-    second_opinion: p => h.secondOpinion(caller(p), p.question, p.evidence ?? '', p.timeoutMs, p.reviewers),
+    second_opinion: p => h.secondOpinion(caller(p), p.question, p.evidence ?? '', p.timeoutMs, p.only ? [{ cli: p.only }] : p.reviewers, p.report),
     verdict: p => h.verdict(caller(p), p.id, p.decision, p.reasoning),
     dissolve_council: () => h.dissolveCouncil(),
     critique: p => h.critique(caller(p), p.id, p.text),
@@ -63,6 +64,10 @@ function methods(h: Holon): Record<string, (p: Params) => unknown> {
     kill_report: p => h.killReport(caller(p), p.id, p.reason ?? '', p.force),
     merge_report: p => h.mergeReport(caller(p), p.id, p.testCmd),
     set_test_cmd: p => h.setTestCmd(p.cmd ?? null),
+    set_deploy_cmd: p => h.setDeployCmd(p.cmd ?? null, p.branch),
+    set_push_to: p => h.setPushTo(p.remote ?? null),
+    land_branch: p => h.landBranch(caller(p), String(p.branch ?? '')),
+    pipeline: () => h.pipeline(),
     kb_search: p => h.kbSearch(p.query ?? '', p.kind),
     kb_read: p => h.kbRead(caller(p), p.path),
     kb_write: p => h.kbWrite(caller(p), p.kind, p.title, p.body, !!p.shared),
@@ -72,7 +77,7 @@ function methods(h: Holon): Record<string, (p: Params) => unknown> {
     directive: () => h.getDirective(),
     set_goals: p => h.setGoals(caller(p), p.goals, p.proposalId),
     seat_council: p => h.seatCouncil(p.clis),
-    propose: p => h.propose(caller(p), p.title, p.rationale, p.timeoutMs),
+    propose: p => h.propose(caller(p), p.title, p.rationale, p.timeoutMs, { ownerClass: p.ownerClass, notCovered: p.notCovered }),
     vote: p => h.vote(caller(p), p.id, p.vote, p.reason),
     deliver: p => h.deliver(caller(p), { label: p.label, kind: p.kind, value: p.value, note: p.note }),
     complete: p => h.complete(caller(p), p.summary, p.proposalId),
@@ -144,6 +149,9 @@ export async function serve(h: Holon, socketPath: string): Promise<net.Server> {
       try {
         const req = JSON.parse(line)
         id = req.id
+        // With seats on a terminal host: one that outlived a restart must not act before it exists
+        // again in the new daemon, and a new seat must not start before the host is connected.
+        await h.seatsBack
         if (req.method === 'subscribe') {
           subscribers.add(sock)
           return reply({ id, result: true })

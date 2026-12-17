@@ -27,9 +27,24 @@ it('a dead local gateway walls omniroute, so new G0 seats never land on it', asy
   h.setSettings({ freePools: { opencode: true, omniroute: true, openrouter: false } })
   const dir = h.create({ label: 'Director', cli: 'claude', cwd: home, lead: true })
   await h.heal(Date.now(), false)
-  expect(h.recentActions().find(a => a.action === 'gateway_down')?.args).toMatchObject({ host: '127.0.0.1', port: 20128 })
   const models = [0, 1, 2, 3].map(i => h.spawn(dir.id, { label: `B${i}`, cli: 'claude', cwd: home, grade: 0 }).model)
   expect(models.every(m => !m!.startsWith('omniroute/'))).toBe(true)
+})
+
+it('a gateway already down at start is walled but not reported as going down; a seen fall is', async () => {
+  let up = false
+  h = new Holon({ home, socketPath: join(home, 'holon.sock'), mcpEntry: '/dev/null', gatewayUp: async () => up })
+  h.setSettings({ freePools: { opencode: true, omniroute: true, openrouter: false } })
+  const downs = () => h.recentActions().filter(a => a.action === 'gateway_down')
+  await h.heal(Date.now(), false)
+  expect((h as any).providerOutUntil.omniroute).toBeDefined()
+  expect(downs()).toHaveLength(0)
+  up = true
+  await h.heal(Date.now(), false)
+  up = false
+  await h.heal(Date.now(), false)
+  expect(downs()).toHaveLength(1)
+  expect(downs()[0].args).toMatchObject({ host: '127.0.0.1', port: 20128 })
 })
 
 it('a live gateway clears the wall and logs nothing new on the next look', async () => {

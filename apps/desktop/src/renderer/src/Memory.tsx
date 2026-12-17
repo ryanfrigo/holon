@@ -6,6 +6,8 @@ interface KbEntry extends KbItem { body: string; readBy?: Record<string, number>
 
 const KINDS = ['decision', 'fact', 'lesson', 'playbook', 'person']
 
+const niceTitle = (t: string) => /\s/.test(t) ? t : t.replace(/(?<!\d)-|-(?!\d)/g, ' ').replace(/^./, c => c.toUpperCase())  // a slug title reads as words; dates keep their dashes
+
 // The org's memory: every entry the knowledge base holds, filtered by kind and
 // searchable, with the chosen one read in full beside the list.
 export function Memory() {
@@ -62,6 +64,8 @@ export function Memory() {
       .then(setEntry).catch(e => { setEntry(null); setError(errorText(e)) })
   }
 
+  useEffect(() => { if (path === null && rows.length) open(rows[0].path) }, [rows, path])
+
   return (
     <div className="memory">
       <div className="memory-list">
@@ -91,7 +95,7 @@ export function Memory() {
           )}
           {rows.map(e => (
             <button key={e.path} className={`memory-row ${e.path === path ? 'on' : ''}`} onClick={() => open(e.path)}>
-              <span className="m-title">{e.title}</span>
+              <span className="m-title" title={niceTitle(e.title)}>{niceTitle(e.title)}</span>
               <span className="m-kind">{e.kind}</span>
               <span className="m-meta">{e.by || 'unknown'} · {ago(e.updated)} · <span className="m-reads">{e.reads ? `read ${e.reads}×` : 'never read'}</span></span>
             </button>
@@ -101,7 +105,7 @@ export function Memory() {
       <div className="memory-reader">
         {entry ? (
           <>
-            <h1>{entry.title}</h1>
+            <h1>{niceTitle(entry.title)}</h1>
             <div className="m-meta">
               <span className="m-kind">{entry.kind}</span> · by {entry.by || 'unknown'} · {new Date(entry.updated).toLocaleString()}
             </div>

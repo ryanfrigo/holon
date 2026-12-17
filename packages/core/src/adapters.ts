@@ -1,7 +1,21 @@
 import { chmodSync, accessSync, constants, statSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join } from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { rootOf } from './projects.ts'
+
+// macOS /usr/bin/git is an xcrun shim that writes a cache file to /tmp. Codex's read-only sandbox
+// refuses that write, so a read-only reviewer could not run git show or git diff (needle review,
+// 2026-12-11). The real binary xcrun points to needs no cache.
+let realGit: string | null | undefined
+export function realGitDir(): string | null {
+  if (realGit !== undefined) return realGit
+  realGit = null
+  if (process.platform === 'darwin') {
+    try { realGit = dirname(execFileSync('xcrun', ['--find', 'git'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()) } catch {}
+  }
+  return realGit
+}
 
 // Safe without a subscription or an OpenRouter key.
 export const DEFAULT_FREE_MODEL = 'opencode/big-pickle'
@@ -73,6 +87,14 @@ export const READ_ONLY_TOOLS = ['mcp__holon', 'Read', 'Grep', 'Glob',
 // git diff --no-index reads any file on disk, and --output writes one.
 export const READ_ONLY_DENY = ['WebFetch', 'WebSearch', 'Bash(git * --no-index*)', 'Bash(git * --output*)', 'Read(~/.ssh/**)', 'Read(~/.aws/**)', 'Read(~/.gnupg/**)', 'Read(~/.config/**)', 'Read(~/.netrc)', 'Read(**/.env*)']
 
+// OpenCode takes the same shell allow-list as patterns; the last matching rule wins. With bash
+// denied outright, a read-only reviewer could not run git show or git diff (needle review,
+// 2026-12-12). OpenCode 2.1.3 checks each part of a command: tested live, it denies &&, ;, |,
+// $(...) and backticks after an allowed git; '*>*' stops a redirect that it would let write a file.
+export const OPENCODE_READ_ONLY_BASH: Record<string, string> = { '*': 'deny',
+  ...Object.fromEntries(READ_ONLY_TOOLS.flatMap(t => /^Bash\((.+):\*\)$/.exec(t)?.[1] ?? []).map(c => [c + '*', 'allow'])),
+  'git * --no-index*': 'deny', 'git * --output*': 'deny', '*>*': 'deny' }
+
 export function leadInstructions(): string {
   const fake = process.env.HOLON_FAKE_CLIS === '1'
   const jev = fake || (process.env.PATH ?? '').split(delimiter).some(dir => {
@@ -125,6 +147,11 @@ Reports are often other coding agents. They show menus and permission prompts; a
 with press. Check their work yourself before reporting it done.`
 }
 
+// A seat settings file that accepts the bypass-permissions warning can stand in for the owner's.
+function leanSeat(file: string): boolean {
+  try { return JSON.parse(readFileSync(file, 'utf8')).skipDangerousModePermissionPrompt === true } catch { return false }
+}
+
 function mcpServer(ctx: LaunchContext) {
   return {
     command: process.execPath,
@@ -168,7 +195,15 @@ export const CLI_TABLE = {
       // The owner's Claude plugins and hooks load in every seat too. claude-settings.json in the
       // Holon root overrides them for seats only (e.g. a hook that blocks curl).
       const seat = join(rootOf(ctx.home), 'claude-settings.json')
-      if (existsSync(seat)) args.push('--settings', seat)
+      if (existsSync(seat)) {
+        args.push('--settings', seat)
+        // Lean seats: the owner's own CLAUDE.md, skills, agents and hooks cost every seat about 9k
+        // tokens a turn (35.8k against 26.8k on an empty prompt, measured 2026-12-09), and his status
+        // hook ran on each tool call. A seat reads the project's and its own settings only. Without
+        // the owner's settings a yolo seat stops on the bypass warning, so this is on only when the
+        // seat file itself accepts that warning.
+        if (leanSeat(seat)) args.push('--setting-sources', 'project,local')
+      }
       // Only Holon's MCP server: the owner's own servers (one seat started six) cost a process each
       // and their tool lists ride along in every turn.
       args.push('--strict-mcp-config')
@@ -194,8 +229,12 @@ export const CLI_TABLE = {
       // No update prompt: a task typed into it selects "Update now", which exits.
       const args = ['--no-daemon', '-C', ctx.cwd, '-c', 'check_for_update_on_startup=false']
       if (ctx.model) args.push('-m', ctx.model)
-      if (ctx.readOnly) args.push('--sandbox', 'read-only', '-a', 'never')
-      else if (ctx.yolo) args.push('--dangerously-bypass-approvals-and-sandbox')
+      let env: Record<string, string> | undefined
+      if (ctx.readOnly) {
+        args.push('--sandbox', 'read-only', '-a', 'never')
+        const git = realGitDir()
+        if (git) env = { PATH: git + delimiter + (process.env.PATH ?? '') }
+      } else if (ctx.yolo) args.push('--dangerously-bypass-approvals-and-sandbox')
       if (ctx.lead) {
         const s = mcpServer(ctx)
         args.push(
@@ -206,9 +245,10 @@ export const CLI_TABLE = {
           '-c', `developer_instructions=${toml(leadInstructions())}`,
         )
       }
-      return { command: this.command, args }
+      return { command: this.command, args, ...(env ? { env } : {}) }
     },
-    tierModels: { light: 'gpt-6-luna', standard: 'gpt-6-astra', heavy: 'gpt-6-astra' },
+    // gpt-6-astra: "not supported when using Codex with a ChatGPT account" since 2026-12-10.
+    tierModels: { light: 'gpt-6-luna', standard: 'gpt-6-luna', heavy: 'gpt-6-luna' },
   },
   gemini: {
     command: 'gemini',
@@ -238,7 +278,12 @@ export const CLI_TABLE = {
       const config: Record<string, unknown> = { $schema: 'https://opencode.ai/config.json', model: ctx.model ?? DEFAULT_FREE_MODEL }
       // Reading outside the workspace asks by default, and nobody answers a seat's prompts: a
       // read-only reviewer once sat 7 minutes on one while searching ~ for a secrets file.
-      if (ctx.readOnly) config.permission = { edit: 'deny', bash: 'deny', webfetch: 'allow', external_directory: 'deny' }
+      // The org's own record stays readable: with every outside read denied, a needle reviewer could not
+      // check one claim against the action log (2026-12-13). Its top-level files and kb only: worktrees and
+      // test runs in the home hold .env files and secrets. OpenCode 2.1.3, tested live: it matches the
+      // folder, '*' crosses '/', and the last match wins.
+      if (ctx.readOnly) config.permission = { edit: 'deny', bash: OPENCODE_READ_ONLY_BASH, webfetch: 'allow', external_directory: {
+        '*': 'deny', [join(ctx.home, '*')]: 'allow', [join(ctx.home, '*', '*')]: 'deny', [join(ctx.home, 'kb', '*')]: 'allow', '*/.env*': 'deny' } }
       else if (ctx.yolo) config.permission = { edit: 'allow', bash: 'allow', webfetch: 'allow', external_directory: 'allow' }
       if (ctx.lead) {
         const s = mcpServer(ctx)
@@ -255,7 +300,10 @@ export const CLI_TABLE = {
       const env: Record<string, string> = { OPENCODE_CONFIG: join(dir, 'opencode.json') }
       if (existsSync(keyFile)) env.OPENROUTER_API_KEY = readFileSync(keyFile, 'utf8').trim()
       if (omniKey) env.OMNIROUTE_API_KEY = omniKey
-      return { command: this.command, args: [], env }
+      // OpenCode 2.x attaches to one background service by default, and that service keeps the
+      // OPENCODE_CONFIG of whichever seat started it: from 2026-11-06 every seat ran big-pickle with
+      // another seat's permissions and no holon MCP. A private server reads this seat's config.
+      return { command: this.command, args: ['--standalone'], env }
     },
     tierModels: { light: DEFAULT_FREE_MODEL, standard: DEFAULT_FREE_MODEL, heavy: DEFAULT_FREE_MODEL },
     free: model =>
@@ -329,6 +377,14 @@ const INSTALL: Partial<Record<string, string>> = {
   claude: 'Claude Code (https://docs.anthropic.com/en/docs/claude-code)',
   codex: 'Codex (https://github.com/openai/codex)',
   opencode: 'OpenCode (https://opencode.ai)',
+}
+
+// CLI installers often put their bin folder on PATH only in .zshrc, which a login shell (zsh -lc,
+// how ship-self starts daemons) does not read: OpenCode went unseen for a week that way.
+export function withCliDirs(pathVar: string, home = homedir()): string {
+  const have = pathVar.split(delimiter)
+  const extra = [join(home, '.opencode', 'bin'), join(home, '.local', 'bin')].filter(d => !have.includes(d) && existsSync(d))
+  return [...extra, ...have.filter(Boolean)].join(delimiter)
 }
 
 export function isInstalled(cli: Cli, pathVar = process.env.PATH ?? ''): boolean {

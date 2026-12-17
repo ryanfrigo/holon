@@ -33,7 +33,7 @@ async function busySeats(socket: string): Promise<string[]> {
   } catch { return [] }   // down, or a daemon that predates the call: nothing to wait for
 }
 
-// A restart SIGTERMs every seat's shell, killing a command in flight (exit 137). Waits until none of
+// A restart ends every seat's shell that is not on a terminal host, killing a command in flight (exit 137). Waits until none of
 // `homes` has a seat mid-command on `quietPolls` consecutive polls (a single sample can land between
 // spinner frames, so any busy poll resets the count). Returns the busy seat ids per home still busy
 // when the bound ran out ({} once quiet), so the caller can log them.
@@ -52,6 +52,26 @@ export async function waitForQuiet(homes: string[], o: { timeoutMs?: number; pol
     } else if (++quiet >= quietPolls) return {}
     if (Date.now() >= end) return last
     await new Promise(r => setTimeout(r, Math.min(pollMs, Math.max(0, end - Date.now()))))
+  }
+}
+
+// Takes a daemon down for a restart. SIGTERM means a real stop (quit, or an owner killing it), so the
+// restart is asked for over the socket first; a daemon on the terminal host then leaves its seats
+// running. A daemon that predates the call gets the SIGTERM it always did. Returns once it is gone,
+// or after 10 s (the new daemon then refuses to start, and the caller sees it did not come back).
+export async function stopForRestart(socket: string, pid: number) {
+  let asked = false
+  try {
+    const c = await HolonClient.connect(socket)
+    try { await c.call('restart_daemon'); asked = true } finally { c.close() }
+  } catch {}
+  if (!pid) return
+  const term = () => { try { process.kill(pid, 'SIGTERM') } catch {} }
+  if (!asked) term()
+  for (let i = 0; i < 40; i++) {
+    try { process.kill(pid, 0) } catch { return }
+    if (asked && i === 20) term()
+    await new Promise(r => setTimeout(r, 250))
   }
 }
 

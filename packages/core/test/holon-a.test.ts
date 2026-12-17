@@ -311,6 +311,7 @@ describe('durability and heartbeat', () => {
     vi.spyOn(Terminal.prototype, 'type').mockImplementation(async (text: string) => { typed.push(text) })
     expect(await again.restore()).toBe(2)
     expect(typed.some(t => t.includes('daemon restarted') && t.includes('TASK-MARKER'))).toBe(true)
+    expect(typed.some(t => t.includes('session was resumed') && t.includes('timers'))).toBe(true)
     again.shutdown()
   })
 
@@ -386,11 +387,59 @@ describe('durability and heartbeat', () => {
     for (let i = 1; i <= 3; i++) {                                  // surplus keeps the wait at 10 min
       expect(h.beat(t0 + i * 10 * min)).toBe(true)
       const last = typed.at(-1)!
-      expect(last).toContain('of the Claude week is unused')
+      expect(last).toContain('of the Claude week will be left over')
       expect(last).toContain('unmet goals and no one working')
       expect(last).toContain('1 question(s) are still waiting on the human (esc-open blocks: G1 pay requests 0)')
       expect(last).not.toContain('esc-done')
     }
+  })
+
+  it('warns on a beat when the Claude week runs out before its reset', async () => {
+    const dir = h.create({ label: 'Director', cli: 'shell', cwd: home })
+    ;(h as any).directive = { text: 't', workspace: home, directorId: dir.id, goals: ['g1'], deliverables: [], status: 'running', startedAt: '', heartbeatMin: 10 }
+    await h.wait(null, dir.id, 1500, 20000)
+    const t0 = Date.now(), min = 60_000
+    writeFileSync(join(rootOf(home), 'claude-plan.json'), JSON.stringify({ plan: { bars: [{ label: 'week', usedPct: 60, resetsAt: new Date(t0 + 96 * 3600_000).toISOString() }] } }))
+    const typed: string[] = []
+    vi.spyOn(Terminal.prototype, 'type').mockImplementation(async (text: string) => { typed.push(text) })
+    h.beat(t0)
+    expect(h.beat(t0 + 10 * min)).toBe(true)
+    expect(typed.at(-1)).toMatch(/Claude week is 60% used: at this rate it runs out in 48h, but it resets in 96h.*codex or grade 0/)
+  })
+
+  it('names the seats that took most of the Claude spend since the last beat', async () => {
+    const dir = h.create({ label: 'Director', cli: 'shell', cwd: home })
+    ;(h as any).directive = { text: 't', workspace: home, directorId: dir.id, goals: ['g1'], deliverables: [], status: 'running', startedAt: '', heartbeatMin: 10 }
+    await h.wait(null, dir.id, 1500, 20000)
+    const t0 = Date.now(), min = 60_000
+    writeFileSync(join(rootOf(home), 'claude-plan.json'), JSON.stringify({ plan: { bars: [{ label: 'week', usedPct: 60, resetsAt: new Date(t0 + 96 * 3600_000).toISOString() }] } }))
+    const typed: string[] = []
+    vi.spyOn(Terminal.prototype, 'type').mockImplementation(async (text: string) => { typed.push(text) })
+    const usage = (h as any).usageCache as Map<string, any>
+    const seat = (id: string, label: string, cli: string, model: string, costUsd: number) => usage.set(id, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd, label, cli, model })
+    seat('eng', 'Engineering', 'claude', 'opus', 100); seat('sales', 'Sales', 'claude', 'sonnet', 10); seat('cx', 'Builder', 'codex', 'gpt', 0)
+    h.beat(t0)
+    expect(h.beat(t0 + 10 * min)).toBe(true)
+    expect(typed.at(-1)).not.toContain('Most of this org')              // the first beat only takes the snapshot
+    seat('eng', 'Engineering', 'claude', 'opus', 160); seat('sales', 'Sales', 'claude', 'sonnet', 12); seat('cx', 'Builder', 'codex', 'gpt', 500)
+    seat('new', 'Docs', 'claude', 'sonnet', 18)                        // a new seat counts in full
+    expect(h.beat(t0 + 40 * min)).toBe(true)                          // a quiet beat doubles the wait
+    expect(typed.at(-1)).toContain("Most of this org's Claude spend since the last beat: Engineering (opus) 75%, Docs (sonnet) 23%.")
+  })
+
+  it('says the week runs out, not that it is unused, when both hold', async () => {
+    const dir = h.create({ label: 'Director', cli: 'shell', cwd: home })
+    ;(h as any).directive = { text: 't', workspace: home, directorId: dir.id, goals: ['g1'], deliverables: [], status: 'running', startedAt: '', heartbeatMin: 10 }
+    await h.wait(null, dir.id, 1500, 20000)
+    const t0 = Date.now(), min = 60_000
+    // 22% unused and 42h to reset, but 78% in 126h runs out in about 35h
+    writeFileSync(join(rootOf(home), 'claude-plan.json'), JSON.stringify({ plan: { bars: [{ label: 'week', usedPct: 78, resetsAt: new Date(t0 + 42 * 3600_000).toISOString() }] } }))
+    const typed: string[] = []
+    vi.spyOn(Terminal.prototype, 'type').mockImplementation(async (text: string) => { typed.push(text) })
+    h.beat(t0)
+    expect(h.beat(t0 + 10 * min)).toBe(true)
+    expect(typed.at(-1)).toMatch(/Claude week is 78% used: at this rate it runs out in 3\dh/)
+    expect(typed.at(-1)).not.toContain('unused')
   })
 
   it('counts an unmerged report branch as progress and tells the head to merge it', async () => {
@@ -448,7 +497,7 @@ describe('durability and heartbeat', () => {
     h.beat(t0)
     expect(h.beat(t0 + 10 * min)).toBe(true)
     expect(h.beat(t0 + 20 * min)).toBe(true)     // nothing shipped, but no back-off: the quota is use-it-or-lose-it
-    expect(typed.at(-1)).toContain('66% of the Claude week is unused')
+    expect(typed.at(-1)).toContain('60% of the Claude week will be left over')   // 66% unused, less 6% at the week's rate
   })
 })
 

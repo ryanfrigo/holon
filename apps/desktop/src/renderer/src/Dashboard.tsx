@@ -3,6 +3,7 @@ import { holon, type Escalation, type Project } from './holon.ts'
 import { UsagePanel } from './Org.tsx'
 import { Num } from './Num.tsx'
 import { press } from './press.ts'
+import { InboxCard } from './Board.tsx'
 import { openAskSummary } from '../../../../../packages/core/src/asks.ts'
 
 interface Summary {
@@ -55,9 +56,13 @@ export function Dashboard({ projects, onOpen }: { projects: Project[]; onOpen: (
   const [rows, setRows] = useState<Record<string, Row>>({})
   const [busy, setBusy] = useState(false)
   const [asks, setAsks] = useState<Record<string, ReturnType<typeof openAskSummary>>>({})
+  const [open, setOpen] = useState<Record<string, Escalation[]>>({})
   const load = () => {
     for (const p of projects) holon.callIn<Escalation[]>(p.slug, 'escalations')
-      .then(es => setAsks(a => ({ ...a, [p.slug]: openAskSummary(es) }))).catch(() => {})
+      .then(es => {
+        setAsks(a => ({ ...a, [p.slug]: openAskSummary(es) }))
+        setOpen(o => ({ ...o, [p.slug]: es.filter(e => e.to === null && e.status === 'open') }))
+      }).catch(() => {})
     for (const p of projects) holon.callIn<Summary>(p.slug, 'summary')
       .then(s => setRows(r => ({ ...r, [p.slug]: s })))
       .catch(() => setRows(r => ({ ...r, [p.slug]: { down: true } })))
@@ -68,6 +73,8 @@ export function Dashboard({ projects, onOpen }: { projects: Project[]; onOpen: (
     return () => clearInterval(t)
   }, [projects])
 
+  // Every project's asks in one list, oldest first, so the owner answers them without opening each tab.
+  const waiting = projects.flatMap(p => (open[p.slug] ?? []).map(e => ({ p, e }))).sort((a, b) => Date.parse(a.e.ts) - Date.parse(b.e.ts))
   const live = Object.values(rows).filter((r): r is Summary => !('down' in r))
   const sum = (f: (r: Summary) => number) => live.reduce((s, r) => s + f(r), 0)
   const pausedCount = live.filter(r => r.paused).length
@@ -102,8 +109,15 @@ export function Dashboard({ projects, onOpen }: { projects: Project[]; onOpen: (
             <div><b><Num value={sum(r => r.merges7d)} /></b><span>merges 7d</span></div>
             <div><b><Num value={sum(r => r.tokensIn)} live format={short} /></b><span>tokens in</span></div>
             <div><b><Num value={sum(r => r.tokensOut)} live format={short} /></b><span>tokens out</span></div>
-            <div><b><Num value={sum(r => r.costUsd)} live format={dollars} /></b><span>API-equiv</span></div>
+            <div title="What these tokens would cost at API prices. Subscriptions and free models do not bill this."><b><Num value={sum(r => r.costUsd)} live format={dollars} /></b><span>API-equiv</span></div>
           </div>
+          {waiting.length > 0 && <>
+            <h3 className="dash-waiting-head">Waiting on you · <Num value={waiting.length} /></h3>
+            <div className="dash-waiting">
+              {waiting.map(({ p, e }) => <InboxCard key={`${p.slug}/${e.id}`} esc={e} from={p.name} compact call={(m, a) => holon.callIn(p.slug, m, a)} />)}
+            </div>
+          </>}
+          <div className="cost-wrap">
           <table className="cost dash-rows">
             <thead><tr>
               <th>Status</th><th>Project</th><th>Directive</th><th>Director</th><th>Seats</th>
@@ -138,6 +152,7 @@ export function Dashboard({ projects, onOpen }: { projects: Project[]; onOpen: (
               })}
             </tbody>
           </table>
+          </div>
         </div>
       </main>
     </div>

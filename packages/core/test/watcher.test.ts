@@ -18,12 +18,26 @@ it('recognizes the failures that kept orgs stuck', () => {
   expect(diagnose(seen('Update available · 0.157 → 0.163\n1. Update now\n2. Skip'))?.press).toEqual(['Down', 'Enter'])
   expect(diagnose(seen('■ You’ve hit your usage limit. Upgrade to Pro', { quietMs: 30_000 }))?.issue).toBe('quota')
   expect(diagnose(seen('■ You’ve hit your usage limit.', { quietMs: 1000 }))).toBeNull()            // still moving
+  // A model's own limit names the model (a Director, 2026-12-07): no rule matched, so it waited for the classifier.
+  expect(diagnose(seen("You've hit your Fable limit · resets 11am (America/Los_Angeles)", { quietMs: 30_000 }))?.issue).toBe('quota')
   const quoting = ['⏺ The Codex reviewer said "You’ve hit your usage limit", so I failed over.', ...Array(15).fill('more work'), '❯ ']
   expect(diagnose(seen(quoting.join('\n'), { quietMs: 60_000 }))).toBeNull()                         // quoted, not blocked
+  // A Claude agent's own words at the bottom of the screen (a Director, 2026-12-13 06:49Z).
+  const prose = ['⏺ Nothing changes this beat. The trial branch stays gated for Monday.', '  Codex is out of credits until 2027-01-09, and free models are barred.', '', '  The next check is at 13:07Z.', '', '❯ ']
+  expect(diagnose(seen(prose.join('\n'), { cli: 'claude', quietMs: 60_000 }))).toBeNull()
+  // The CLI's own notice still counts, under the agent's words or under ⎿.
+  expect(diagnose(seen([...prose.slice(0, 3), "You've hit your limit · resets 11am (America/Los_Angeles)", '❯ '].join('\n'), { cli: 'claude', quietMs: 60_000 }))?.issue).toBe('quota')
+  expect(diagnose(seen([...prose.slice(0, 2), "  ⎿  You've hit your limit · resets 11am", '❯ '].join('\n'), { cli: 'claude', quietMs: 60_000 }))?.issue).toBe('quota')
+  // A real wall, from a saved Director screen (2026-10-23): the notice sits under ⎿.
+  const wall = ['⏺ Usage limit reached again · continuing automatically at 11am · esc to cancel', "  ⎿  You've hit your weekly limit · resets 11am (America/Los_Angeles)", '     /usage-credits to finish what you’re working on.', '', '❯ ']
+  expect(diagnose(seen(wall.join('\n'), { cli: 'claude', quietMs: 60_000 }))?.issue).toBe('quota')
   expect(diagnose(seen('bye', { exitCode: 1 }))?.issue).toBe('crashed')
   expect(diagnose(seen('bye', { exitCode: 129 }))).toBeNull()               // killed on purpose
   expect(diagnose(seen('Do you want to proceed?\n❯ 1. Yes', { quietMs: 6 * 60_000 }))?.issue).toBe('stuck-prompt')
   expect(diagnose(seen('Do you want to proceed?', { quietMs: 30_000 }))).toBeNull()  // give the lead time
+  const selfDenied = 'rm -f /tmp/o1\n ⚠ Claude Code will automatically block this request in 0:40, to avoid holding\n up an unattended session\n Do you want to proceed?\n ❯ 1. Yes\n   2. No'
+  expect(diagnose(seen(selfDenied, { promptForMs: 60_000 }))).toBeNull()                             // closes by itself
+  expect(diagnose(seen(selfDenied, { promptForMs: 6 * 60_000 }))?.issue).toBe('stuck-prompt')        // the countdown did not fire
   expect(diagnose(seen('⏺ Your message looks cut off. It starts mid-sentence'))?.issue).toBe('truncated-brief')
   expect(diagnose(seen('✻ Worked for 3m · done 1:00 PM'))).toBeNull()
   const dropped = "⎿ API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)\n❯ "
@@ -31,6 +45,34 @@ it('recognizes the failures that kept orgs stuck', () => {
   expect(diagnose(seen('⎿ API Error: Your computer went to sleep mid-response.', { quietMs: 2 * 60_000 }))?.issue).toBe('api-dropped')
   expect(diagnose(seen(dropped, { quietMs: 10_000 }))).toBeNull()                    // it may retry by itself
   expect(diagnose(seen('⎿ API Error: 400 too many total text bytes', { quietMs: 2 * 60_000 }))?.issue).not.toBe('api-dropped')
+})
+
+// The screen six seats in one org sat on from 12-06 09:08Z to 12-07 01:11Z, with no ask raised.
+it('a quiet Claude seat whose screen ends in a lost login is found, with nothing pressed or typed', () => {
+  const LOST = '⏺ Checking the deploy\n  ⎿  Login reached its time limit · Please run /login\n\n❯ \n'
+  const f = diagnose(seen(LOST, { cli: 'claude', quietMs: 60_000 }))
+  expect(f).toMatchObject({ issue: 'login' })
+  expect(f?.press).toBeUndefined(); expect(f?.type).toBeUndefined(); expect(f?.notify).toBeUndefined()
+  expect(diagnose(seen('⎿ API Error: 401 OAuth token has expired. Please obtain a new token or refresh your existing token.\n❯ ', { cli: 'claude', quietMs: 60_000 }))?.issue).toBe('login')
+  expect(diagnose(seen(LOST, { cli: 'claude', quietMs: 10_000 }))).toBeNull()                       // still drawing
+  expect(diagnose(seen(LOST, { cli: 'codex', quietMs: 60_000 }))).toBeNull()                        // Claude seats only
+  expect(diagnose(seen(LOST + 'more\n'.repeat(20), { cli: 'claude', quietMs: 60_000 }))).toBeNull() // scrolled past: not the tail
+  // The shapes on the real 11-25 screens.
+  for (const line of ['  ⎿  Not logged in · Please run /login', '  ⎿  Login expired · Please run /login'])
+    expect(diagnose(seen(`⏺ Reading the brief\n${line}\n\n❯ \n`, { cli: 'claude', quietMs: 60_000 }))?.issue).toBe('login')
+})
+
+// A seat that quotes the text, or edits a file holding it, has a working login (a holon Director on 11-07).
+it('a seat quoting or editing the lost-login text is not logged out', () => {
+  const quoted = "⏺ The six seats all show 'Login reached its time limit · Please run /login', so I asked the owner.\n\n❯ \n"
+  expect(diagnose(seen(quoted, { cli: 'claude', quietMs: 60_000 }))).toBeNull()
+  const diff = "  12 +const LOST = 'Login reached its time limit · Please run /login'\n  13 +const DAY = 24 * 3600_000\n"
+  expect(diagnose(seen(diff, { cli: 'claude', quietMs: 60_000 }))).toBeNull()
+  // At a permission prompt for that edit: the lead gets the prompt; the seat is not restarted under it.
+  const prompt = `⏺ Update(packages/core/test/heal-login.test.ts)\n${diff} Do you want to proceed?\n ❯ 1. Yes\n   2. No\n`
+  expect(diagnose(seen(prompt, { cli: 'claude', quietMs: 60_000, promptForMs: 60_000 }))?.issue).toBe('stuck-prompt')
+  const prompt2 = `⏺ Update(test.ts)\n  ⎿  Login expired · Please run /login\n Do you want to proceed?\n ❯ 1. Yes\n`
+  expect(diagnose(seen(prompt2, { cli: 'claude', quietMs: 60_000, promptForMs: 60_000 }))?.issue).toBe('stuck-prompt')
 })
 
 it('quota strings in passing output are not quota', () => {
@@ -49,6 +91,9 @@ it('matches the new free-model quota strings', () => {
   expect(diagnose(seen('Free limit reached', { quietMs: 30_000 }))?.issue).toBe('quota')
   expect(diagnose(seen('Free usage exceeded', { quietMs: 30_000 }))?.issue).toBe('quota')
   expect(diagnose(seen('Error: Go usage limit exceeded', { quietMs: 30_000 }))?.issue).toBe('quota')   // OpenCode Go's 429
+  // OpenCode 2.1.3's cap on its own free models, seen 2026-11-09 on three G0 builders.
+  expect(diagnose(seen("You've used today's free messages. They reset at 6:50 PM · 11/9/2026.", { quietMs: 30_000 }))?.issue).toBe('quota')
+  expect(diagnose(seen('You’ve used today’s free messages.', { quietMs: 30_000 }))?.issue).toBe('quota')
   expect(diagnose(seen('Free limit reached', { quietMs: 1000 }))).toBeNull()
   expect(diagnose(seen('free usage exceeded', { quietMs: 30_000 }))?.issue).toBe('quota') // case-insensitive
 })
@@ -317,4 +362,17 @@ it('redact catches a key a terminal wrapped across lines, and leaves ordinary wr
   expect(redact(prose)).toBe(prose)
   const wrappedPlain = 'a'.repeat(80) + '\n' + 'b'.repeat(80) + '\nc'
   expect(redact(wrappedPlain)).toBe(wrappedPlain)
+})
+
+import { wallResetAt } from '../src/watcher.ts'
+it('reads the reset a wall message states, in the zone it names, else local time', () => {
+  const now = new Date(2026, 11, 7, 15, 6).getTime()
+  expect(wallResetAt('Usage limit reached · limit resets 5:30pm', now)).toBe(new Date(2026, 11, 7, 17, 30).getTime())
+  expect(wallResetAt('weekly limit · resets Dec 10, 7pm', now)).toBe(new Date(2026, 11, 10, 19, 0).getTime())
+  expect(wallResetAt('You have hit your usage limit.', now)).toBeNull()
+  const utc = Date.parse('2026-12-07T23:06:00Z')   // 3:06pm in Los Angeles, 5:06pm in Chicago
+  expect(wallResetAt("You've hit your Fable limit · resets 11am (America/Los_Angeles)", utc)).toBe(Date.parse('2026-12-08T19:00:00Z'))
+  expect(wallResetAt('resets 1pm (America/Chicago)', utc)).toBe(Date.parse('2026-12-08T19:00:00Z'))
+  expect(wallResetAt('resets 6pm (America/Chicago)', utc)).toBe(Date.parse('2026-12-08T00:00:00Z'))
+  expect(wallResetAt('resets 6pm (Mars/Olympus_Mons)', utc)).toBeNull()
 })

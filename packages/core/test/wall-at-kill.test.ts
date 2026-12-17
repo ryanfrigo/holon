@@ -34,3 +34,12 @@ it('killing a seat that is merely done marks nothing', async () => {
   h.killReport(null, eng.id, 'merged')
   expect((h as any).quotaOutUntil.opencode).toBeUndefined()
 })
+
+it('killing a seat walled on its own model leaves the pool open: only that model is out', async () => {
+  const eng = h.create({ label: 'Eng', cli: 'claude', model: 'fable', cwd: home, grade: 2 })
+  await h.wait(null, eng.id, 2000, 20000)
+  await h.type(null, eng.id, "printf 'You have hit your Fable limit\\n'")
+  await h.wait(null, eng.id, 500)
+  h.killReport(null, eng.id, 'walled')
+  expect((h as any).quotaOutUntil.claude).toBeUndefined()
+})

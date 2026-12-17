@@ -72,6 +72,20 @@ describe('daily needle review', () => {
     expect(h.list().find(n => n.id === again)!.parentId).toBe(d.id)
   })
 
+  it('a dark wake starts no review and spends nothing; the first real wake runs it', async () => {
+    director()
+    const t0 = Date.now()
+    landAt(t0 + 15 * 60_000)
+    h.darkWake = async () => true
+    await h.awakeJobs(t0 + 16 * 60_000)
+    expect(reviewers()).toHaveLength(0)
+    expect((h as any).directive.lastNeedleAt).toBeUndefined()
+    expect(h.recentActions().some(a => a.action === 'org_review' || a.action === 'heartbeat')).toBe(false)
+    h.darkWake = async () => false
+    await h.awakeJobs(t0 + 17 * 60_000)
+    expect(reviewers()).toHaveLength(1)
+  })
+
   it('can be turned off, and a time of day is honoured', async () => {
     director()
     h.setSettings({ needleReview: false })
@@ -224,7 +238,7 @@ describe('daily needle review', () => {
   it('a large day of commits stays out of the typed brief', async () => {
     director()
     landAt(Date.now() + DAY - 5000)
-    for (let i = 0; i < 300; i++) { writeFileSync(join(repo, `big${i}.ts`), 'x'); sh(repo, 'add', '.') ; if (i % 20 === 19) landAt(Date.now() + DAY - 4000) }
+    for (let i = 0; i < 300; i++) { writeFileSync(join(repo, `big${i}.ts`), 'x'); if (i % 20 === 19) landAt(Date.now() + DAY - 4000) }
     landAt(Date.now() + DAY - 3000)
     await h.needleReview(Date.now() + DAY + 1000)
     const brief = typed.map(t => t.text).join('\n')

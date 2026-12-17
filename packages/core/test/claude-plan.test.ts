@@ -151,3 +151,30 @@ it('no Claude login is not a refusal: no backoff, and signing in shows up on the
   expect((await claudePlan(file, out)).error).toBe('not signed in')   // asked again, not "rate limited"
   expect((await claudePlan(file, signedIn)).bars[0].usedPct).toBe(10)
 })
+
+it('keeps recent week readings for the pace check, and drops them when the week resets', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'holon-')), 'claude-plan.json')
+  const week = (usedPct: number) => async (): Promise<Plan> => ({ provider: 'Claude', bars: [{ label: 'week', usedPct }], checkedAt: '' })
+  const trail = () => JSON.parse(readFileSync(file + '.trail', 'utf8'))
+  const age = () => {
+    const c = JSON.parse(readFileSync(file, 'utf8')); c.at -= 6 * 60_000; writeFileSync(file, JSON.stringify(c))
+    writeFileSync(file + '.trail', JSON.stringify(trail().map((x: any) => ({ ...x, at: x.at - 6 * 60_000 }))))
+  }
+  await claudePlan(file, week(30)); age()
+  await claudePlan(file, week(34))
+  expect(trail().map((x: any) => x.used)).toEqual([30, 34])
+  age()
+  await claudePlan(file, week(2))                                       // a new week: older readings no longer compare
+  expect(trail().map((x: any) => x.used)).toEqual([2])
+})
+
+it('keeps the readings when an older build rewrites the cache, and notes the reading it fetched', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'holon-')), 'claude-plan.json')
+  await claudePlan(file, async () => ({ provider: 'Claude', bars: [{ label: 'week', usedPct: 30 }], checkedAt: '' }))
+  const at = Date.now() + 1000                                          // the old desktop app fetched next, and wrote no readings
+  writeFileSync(file, JSON.stringify({ plan: { provider: 'Claude', bars: [{ label: 'week', usedPct: 31 }], checkedAt: '' }, at }))
+  let calls = 0
+  await claudePlan(file, async () => { calls++; return ok() })         // fresh: read, not fetched
+  expect(calls).toBe(0)
+  expect(JSON.parse(readFileSync(file + '.trail', 'utf8')).map((x: any) => x.used)).toEqual([30, 31])
+})

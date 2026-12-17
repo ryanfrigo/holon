@@ -31,6 +31,38 @@ it('learns which pools are out from the vendors\' own limits, before any seat wa
   expect(out.claude).toBeUndefined()
 })
 
+it('a fresh plan read with room reopens a pool a stale screen closed; a stale or failed read does not', async () => {
+  const now = Date.now()
+  const claude = (checkedAt: string, extra = {}): Plan[] => [{ provider: 'Claude', bars: [{ label: 'week', usedPct: 2, resetsAt: later(160) }], checkedAt, ...extra }]
+  ;(h as any).quotaOutUntil = { claude: now + 3600_000, codex: now + 3600_000 }
+  plans = claude(new Date(now - 20 * 60_000).toISOString())
+  await h.refreshPools(now)
+  expect((h as any).quotaOutUntil.claude).toBe(now + 3600_000)            // read is older than 15 min
+  plans = claude(new Date(now).toISOString(), { error: 'HTTP 500' })
+  await h.refreshPools(now)
+  expect((h as any).quotaOutUntil.claude).toBe(now + 3600_000)
+  plans = claude(new Date(now - 60_000).toISOString())
+  await h.refreshPools(now)
+  expect((h as any).quotaOutUntil.claude).toBeUndefined()
+  expect((h as any).quotaOutUntil.codex).toBe(now + 3600_000)             // no Codex read: left alone
+  expect(h.spawn(null, { label: 'B', cli: 'claude', grade: 2, cwd: home }).cli).toBe('claude')
+})
+
+it('does not reopen on a full bar with no reset time, or on a read made before the wall was seen', async () => {
+  const now = Date.now()
+  ;(h as any).quotaOutUntil = { claude: now + 3600_000 }
+  plans = [{ provider: 'Claude', bars: [{ label: 'week', usedPct: 2 }, { label: '5-hour', usedPct: 100 }], checkedAt: new Date(now).toISOString() }]
+  await h.refreshPools(now)
+  expect((h as any).quotaOutUntil.claude).toBe(now + 3600_000)
+  ;(h as any).quotaSeenAt = { claude: now - 60_000 }
+  plans = [{ provider: 'Claude', bars: [{ label: 'week', usedPct: 2 }], checkedAt: new Date(now - 120_000).toISOString() }]
+  await h.refreshPools(now)
+  expect((h as any).quotaOutUntil.claude).toBe(now + 3600_000)            // cached from before the wall
+  plans[0].checkedAt = new Date(now - 30_000).toISOString()
+  await h.refreshPools(now)
+  expect((h as any).quotaOutUntil.claude).toBeUndefined()                 // read after the wall
+})
+
 it('a G0 builder goes to G1 on Claude while the OpenCode pool is out, instead of walling at once', () => {
   ;(h as any).quotaOutUntil = { opencode: Date.now() + 96 * 3600_000 }
   const b = h.spawn(null, { label: 'Builder', cli: 'claude', grade: 0, cwd: home })

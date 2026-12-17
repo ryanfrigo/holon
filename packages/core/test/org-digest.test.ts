@@ -57,6 +57,19 @@ describe('digest', () => {
   })
 })
 
+describe('digest: the daemon is not the owner', () => {
+  it('reads a sleep as the computer sleeping, not the owner', async () => {
+    const dir = h.create({ label: 'Director', cli: 'claude', cwd: home, lead: true })
+    running(dir.id)
+    ;(h as any).directive.startedAt = new Date(Date.now() - 60_000).toISOString()
+    ;(h as any).log(null, null, 'slept', { minutes: 40 })
+    let seen = ''
+    await h.refreshDigest(Date.now(), false, async (input: string) => { seen = input; return '- x' })
+    expect(seen).toMatch(/the computer \(asleep, not the owner\) slept/)
+    expect(seen).not.toMatch(/the owner slept/)
+  })
+})
+
 it('secrets an agent pastes into the KB are scrubbed before they are stored', () => {
   const dir = h.create({ label: 'Director', cli: 'claude', cwd: home, lead: true })
   running(dir.id)

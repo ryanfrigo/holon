@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { tmpdir } from 'node:os'
 
 // The self-healing watcher: looks at every terminal's screen for the failures that keep an
 // org stuck, fixes the ones it safely can, and tells a lead about the rest. Known patterns
@@ -121,6 +122,31 @@ function unwrapSecrets(text: string): string {
 
 export const redact = (text: string): string => redactLines(unwrapSecrets(text))
 
+// What goes to a model outside the owner's own plans loses more than credentials: email addresses,
+// phone numbers and vehicle identification numbers are somebody's data, not the model's business.
+// Not part of redact(): the secret scan reads redact() to find credentials, and an email is not one.
+const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g
+const VIN = /\b(?=[A-HJ-NPR-Z0-9]*\d)(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])[A-HJ-NPR-Z0-9]{17}\b/g
+const PHONE = /(?<![\w.-])(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?![\w-])/g
+export const scrub = (text: string): string =>
+  redact(text).replace(EMAIL, '[email]').replace(VIN, '[vin]').replace(PHONE, '[phone]')
+
+// The daemon's own model calls. PRIVATE_MODEL runs on the owner's Claude plan, headless, with no
+// tools, no MCP servers, no settings and no saved session: the input never leaves that plan. Any
+// other model is a jev call to a third party, and its input is scrubbed first.
+export const PRIVATE_MODEL = 'claude:haiku'
+export function runModel(model: string, prompt: string, input: string, timeoutMs: number): Promise<string | null> {
+  return new Promise(resolve => {
+    const own = model.startsWith('claude:')
+    const child = own
+      ? execFile('claude', ['-p', prompt, '--model', model.slice(7), '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--setting-sources', ''],
+          { cwd: tmpdir(), timeout: timeoutMs, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? null : stdout))
+      : execFile('jev', [prompt], { env: { ...process.env, JEV_MODEL: model }, timeout: timeoutMs, maxBuffer: 1 << 20 }, (err, stdout) => resolve(err ? null : stdout))
+    child.stdin?.on('error', () => {})
+    child.stdin?.end(own ? redact(input) : scrub(input))
+  })
+}
+
 // Deep-walks objects/arrays and applies redact() to every string (keys unchanged), returning a copy.
 export function redactJson<T>(value: T): T {
   if (typeof value === 'string') return redact(value) as T
@@ -135,6 +161,17 @@ export function redactJson<T>(value: T): T {
 }
 
 const tail = (screen: string, n: number) => screen.split('\n').slice(-n).join('\n')
+// Claude prints the agent's own words as a ⏺ line and lines indented two spaces; the CLI's notices
+// come unindented or under ⎿. A Director's "Codex is out of credits until 2027-01-09" sat at the bottom
+// of a still screen and paused a whole org for an hour (2026-12-13).
+const withoutProse = (text: string) => {
+  let prose = false
+  return text.split('\n').filter(l => {
+    if (l.startsWith('⏺ ')) prose = true
+    else if (prose && !(l === '' || (l.startsWith('  ') && !l.trimStart().startsWith('⎿')))) prose = false
+    return !prose
+  }).join('\n')
+}
 
 // The task behind a label, without the attempt counter or the id the daemon adds:
 // 'sec-hunt', 'sec-hunt3', 'sec-hunt-2' and 'sec-hunt-7a01' are the same task, so a lead
@@ -174,6 +211,27 @@ export function chattyHeads(events: MessageEvent[], now: number): { caller: stri
     else counts.set(key, { caller: e.caller, target: e.target, count: 1 })
   }
   return [...counts.values()].filter(c => c.count > CHATTY_LIMIT)
+}
+
+// The keys that take a fresh agent CLI past the first-run screen it shows, or null when it shows none.
+// Codex shows its composer at once and decides on the hooks dialog about 5 s later; text typed in
+// between is dropped by the dialog. The status line (model, then the folder) is drawn only after that.
+export function codexReady(screen: string): boolean {
+  return /^\s*\S.* · [~/]\S*\s*$/m.test(screen)
+}
+
+export function startupKeys(screen: string): string[] | null {
+  // Codex asks this on every start once a plugin's hooks change. The brief's Enter used to open
+  // "Review hooks" and the seat sat there: no second opinion returned from 2026-11-22 to 12-06.
+  // A seat never trusts hooks for the owner; it skips, and the hooks do not run in that seat.
+  if (/Hooks need review/i.test(screen) && /esc skip/i.test(screen)) return ['Escape']
+  // Codex draws that dialog about 5 s after its composer, so a brief typed in between lands its
+  // Enter on "Review hooks" and opens this list (2026-12-07, a pricing review sat here). Esc closes
+  // the list and leaves the brief in the composer, unsent; Enter sends it.
+  if (/hooks need review/i.test(screen) && /esc close/i.test(screen)) return ['Escape', 'Enter']
+  if (/trust this folder/i.test(screen) && /No, exit/.test(screen)) return ['Down', 'Enter']
+  if (/Trust and continue|Do you trust/i.test(screen)) return ['Enter']
+  return null
 }
 
 // The terminal is sitting at a permission prompt if the visible bottom says so.
@@ -219,6 +277,52 @@ export function hookHang(screen: string): { hook: string; line: string } | null 
   return null
 }
 export const HOOK_HANG_MS = 90_000
+
+// The reset a wall message states ("resets 11am (America/Los_Angeles)", "resets Dec 8, 7pm"), in the
+// zone it names, else this machine's. A model-only wall (Fable) leaves the plan bars under 100%, so
+// the plan gives no reset and the retry window alone resumed a walled org every hour for a 20-hour
+// wall (12-07). An account in another zone prints its own ("resets 1pm (America/Chicago)").
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+function zoned(t: number, tz: string) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' })
+    .formatToParts(t).map(x => [x.type, +x.value]))
+  return { y: p.year!, mo: p.month! - 1, d: p.day!, off: Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!) - Math.floor(t / 60_000) * 60_000 }
+}
+// The instant a wall clock in tz reads y-mo-d h:mi (two passes settle a DST edge).
+const atZone = (y: number, mo: number, d: number, h: number, mi: number, tz: string) => {
+  const g = Date.UTC(y, mo, d, h, mi)
+  return g - zoned(g - zoned(g, tz).off, tz).off
+}
+export function wallResetAt(screen: string, now: number): number | null {
+  const m = /resets (?:at )?(?:([A-Za-z]{3})[a-z]* (\d{1,2}),? (?:at )?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*\(([A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+)\))?/i.exec(tail(screen, 12))
+  if (!m) return null
+  const tz = m[6] ?? Intl.DateTimeFormat().resolvedOptions().timeZone
+  const h = (+m[3]! % 12) + (m[5]!.toLowerCase() === 'pm' ? 12 : 0), mi = +(m[4] ?? 0)
+  let t: number
+  try {
+    const today = zoned(now, tz)
+    if (m[1]) {
+      const mon = MONTHS.indexOf(m[1].toLowerCase())
+      if (mon < 0) return null
+      t = atZone(today.y, mon, +m[2]!, h, mi, tz)
+      if (t <= now) t = atZone(today.y + 1, mon, +m[2]!, h, mi, tz)
+    } else {
+      t = atZone(today.y, today.mo, today.d, h, mi, tz)
+      if (t <= now) t = atZone(today.y, today.mo, today.d + 1, h, mi, tz)
+    }
+  } catch { return null }   // a zone this runtime does not know: no claim beats a wrong one
+  return t > now && t - now <= 8 * 24 * 3_600_000 ? t : null
+}
+// Claude's own result line, at the start of a line after its ⎿: prose quoting it, or a diff of a file
+// holding it, is a seat with a working login (a holon Director quoted it on 11-07).
+const LOGIN_LINE = /^\s*(?:⎿\s+)?(?:(?:Not logged in|Login expired|Login reached its time limit)\s*(?:·\s*Please run \/login)?\s*$|API Error: 401\b.*(?:OAuth token has expired|Please run \/login))/m
+export const loginGone = (screen: string) => LOGIN_LINE.test(tail(screen, 10))
+
+// The wall names the seat's own model ("You've hit your Fable limit"): that model is out, not the plan.
+export function ownModelWall(screen: string, model: string | undefined): boolean {
+  const m = /hit your ([a-z0-9.]+) (?:usage )?limit/i.exec(tail(screen, 12))
+  return !!m && !!model?.toLowerCase().includes(m[1]!.toLowerCase())
+}
 // Heal runs every 30 s, so a prompt reaches its lead within 45-75 s of appearing.
 export const PROMPT_NUDGE_MS = 45_000
 
@@ -229,11 +333,16 @@ const RULES: ((s: Seen) => Finding | null)[] = [
   s => s.cli === 'claude' && (s.hookForMs ?? 0) >= HOOK_HANG_MS && hookHang(s.screen)
     ? { issue: 'hook-hang', summary: `${s.label} has sat in a ${hookHang(s.screen)!.hook} hook for ${Math.round(s.hookForMs! / 60_000)}+ min`,
         press: ['Escape'], type: 'A hook hung your last turn, so it was interrupted. Carry on from where you were.' } : null,
+  // The Claude login is gone from this seat (six seats sat here 12-06 09:08Z to 12-07 01:11Z, unseen).
+  // Nothing is pressed: heal restarts the seat or asks the owner, and it is not counted as stuck.
+  // A seat at a permission prompt is left to the prompt rule: a restart would lose the tool call it waits on.
+  s => s.cli === 'claude' && s.quietMs > 30_000 && !promptOn(s.screen) && loginGone(s.screen)
+    ? { issue: 'login', summary: `${s.label} lost its Claude login` } : null,
   // Only the bottom of a still screen counts: an agent quoting another's limit message mid-
   // conversation is not itself blocked. Passing output (a ✓ test line) mentioning quota is
   // success, not blockage, whichever CLI printed it.
-  s => s.quietMs > 20_000 && /(hit your usage limit|usage limit reached|rate limit(ed)? exceeded|5h limit: 0%|out of (credits|quota)|free limit reached|free usage exceeded|usage limit exceeded|go usage limit)/i.test(
-    tail(s.screen, 12).split('\n').filter(l => !/^\s*(?:✓|✔|✅|PASS)\s/.test(l)).join('\n'))
+  s => s.quietMs > 20_000 && /(hit your (?:[a-z0-9.]+ )?(?:usage )?limit|usage limit reached|rate limit(ed)? exceeded|5h limit: 0%|out of (credits|quota)|free limit reached|free usage exceeded|usage limit exceeded|go usage limit|used today.s free messages)/i.test(
+    (s.cli === 'claude' ? withoutProse : (t: string) => t)(tail(s.screen, 12)).split('\n').filter(l => !/^\s*(?:✓|✔|✅|PASS)\s/.test(l)).join('\n'))
     ? { issue: 'quota', summary: `${s.label} is out of model quota`,
         notify: `${s.label} (${s.cli}) has hit its usage limit and can't work until it resets. Reassign its task: kill it and spawn the work on another CLI (cli opencode runs free models).` } : null,
   // A turn the network or a sleeping laptop cut off: the agent sits at its prompt looking idle
@@ -247,7 +356,10 @@ const RULES: ((s: Seen) => Finding | null)[] = [
   // A builder at a permission prompt is blocked until its lead presses. promptForMs counts from the
   // first pass that saw the prompt, so a spinner or clock redrawing nearby can't hold it back (the old
   // quietMs-only rule took 5 to 16 minutes). The lead gets the prompt text and answers with press.
+  // Claude Code denies a prompt by itself on a short countdown in an unattended session, so nobody needs
+  // to answer it. Past 5 minutes the countdown has plainly not fired, and the usual nudge applies.
   s => ((s.promptForMs ?? 0) >= PROMPT_NUDGE_MS || s.quietMs > 5 * 60_000) && promptOn(s.screen)
+    && !(/automatically\s+block\s+this\s+request/i.test(s.screen) && (s.promptForMs ?? 0) < 5 * 60_000 && s.quietMs <= 5 * 60_000)
     ? { issue: 'stuck-prompt', summary: `${s.label} is waiting at a permission prompt`,
         notify: `${s.label} is waiting at a permission prompt. It cannot continue until you press. Screen:\n${redact(promptOn(s.screen)!)}\nread_screen it if you need more, then press the option (an approval is yours to judge, nothing is auto-approved).` } : null,
   s => /(message (looks|was|arrived) cut off|starts mid-sentence|got cut off)/i.test(s.screen)
@@ -287,11 +399,6 @@ export function classify(s: Seen, model = FREE_WATCH_MODEL): Promise<Finding | n
     'ISSUE: <short slug> | <one sentence on what is wrong and what its lead should do>.'
   // Under tests there is no real jev; a failed call is treated the same way here.
   if (process.env.HOLON_FAKE_CLIS === '1') return Promise.resolve(null)
-  return new Promise(resolve => {
-    const child = execFile('jev', [prompt], { env: { ...process.env, JEV_MODEL: model }, timeout: 60_000 }, (err, stdout) => {
-      if (err) return resolve(null)
-      resolve(parseFinding(s.label, stdout))
-    })
-    child.stdin?.end(redact(chrome(s.screen)).split('\n').slice(-40).join('\n'))
-  })
+  return runModel(model, prompt, redact(chrome(s.screen)).split('\n').slice(-40).join('\n'), 60_000)
+    .then(stdout => (stdout ? parseFinding(s.label, stdout) : null))
 }

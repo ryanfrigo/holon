@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { describe } from './App.tsx'
-import type { Action, Directive, Escalation, Node } from './holon.ts'
+import { actionWord, byDaemon, type Action, type Directive, type Escalation, type Node } from './holon.ts'
 import { press } from './press.ts'
 
 // A live picture of the org: the chart from you down, and every message travelling along it.
@@ -161,7 +161,7 @@ export function OrgMap({ nodes, actions, escalations, directive, onOpen }: {
       key: `${a.ts}-${i}-${a.action}`,
       from: a.caller ?? YOU,
       to: a.target ?? (a.action === 'escalate' || a.action === 'update' ? YOU : a.caller ?? YOU),
-      label: `${a.action} ${describe(a)}`.slice(0, 48),
+      label: `${actionWord(a.action)} ${describe(a)}`.slice(0, 48),
       color: COLOR[a.action] ?? '#b8ae9c',
     }))
     if (!add.length) return
@@ -246,8 +246,8 @@ export function OrgMap({ nodes, actions, escalations, directive, onOpen }: {
         {feed.map((a, i) => (
           <div key={i} className="feed-row">
             <time>{new Date(a.ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })}</time>
-            <span><strong>{name(a.caller)}</strong> → {name(a.target ?? (a.action === 'escalate' || a.action === 'update' ? null : a.caller))}</span>
-            <span className="feed-what" style={{ color: COLOR[a.action] ?? undefined }}>{a.action}</span>
+            <span><strong>{byDaemon(a) ? 'Holon' : name(a.caller)}</strong>{byDaemon(a) && !a.target ? '' : ` → ${name(a.target ?? (a.action === 'escalate' || a.action === 'update' ? null : a.caller))}`}</span>
+            <span className="feed-what" style={{ color: COLOR[a.action] ?? undefined }}>{actionWord(a.action)}</span>
             <span className="muted">{(t => t.length > 90 ? t.slice(0, 90).trimEnd() + '…' : t)(describe(a))}</span>
           </div>
         ))}

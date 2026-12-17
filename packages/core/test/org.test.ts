@@ -86,7 +86,7 @@ describe('grades', () => {
     expect(place(0, 'claude', none)).toMatchObject({ cli: 'claude', model: 'haiku', grade: 1 })
     expect(place(3, 'claude', s)).toMatchObject({ cli: 'claude', model: 'opus', tier: 'heavy' })
     expect(place(2, 'codex', s)).toMatchObject({ cli: 'codex', model: 'gpt-6-luna' })
-    expect(place(3, 'codex', s)).toMatchObject({ cli: 'codex', model: 'gpt-6-astra' })
+    expect(place(3, 'codex', s)).toMatchObject({ cli: 'codex', model: 'gpt-6-luna' })
   })
 
   it('spawn by grade picks cli and model; settings persist per project', () => {

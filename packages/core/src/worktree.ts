@@ -48,9 +48,9 @@ function whyFailed(err: unknown, timeoutMs: number): string {
   return `could not run (${x.code ?? (err as Error)?.message ?? 'unknown error'})`
 }
 
-function run(cmd: string, cwd: string, timeoutMs: number): Promise<{ ok: boolean; output: string; why?: string }> {
-  return new Promise(resolve => execFile(process.env.SHELL || '/bin/zsh', ['-lc', cmd], { cwd, timeout: timeoutMs, maxBuffer: 20 << 20 },
-    (err, stdout, stderr) => resolve({ ok: !err, output: (stdout + stderr).slice(-3000), ...(err ? { why: whyFailed(err, timeoutMs) } : {}) })))
+export function run(cmd: string, cwd: string, timeoutMs: number, env?: Record<string, string>): Promise<{ ok: boolean; output: string; why?: string; code?: number }> {
+  return new Promise(resolve => execFile(process.env.SHELL || '/bin/zsh', ['-lc', cmd], { cwd, timeout: timeoutMs, maxBuffer: 20 << 20, ...(env ? { env: { ...process.env, ...env } } : {}) },
+    (err, stdout, stderr) => resolve({ ok: !err, output: (stdout + stderr).slice(-3000), ...(err ? { why: whyFailed(err, timeoutMs), ...(typeof err.code === 'number' ? { code: err.code } : {}) } : {}) })))
 }
 
 // A builder's acceptance check: a shell command that proves its work is done.
@@ -116,13 +116,13 @@ const isNotes = (path: string) => path === 'HOLON-LOG.md' || path.startsWith('do
 
 // Rebase onto the base branch, run the acceptance check and the tests in the worktree, then
 // fast-forward the base. Nothing reaches the base unless both pass on the rebased code.
-export async function mergeBranch(wt: Worktree, testCmd?: string, check?: string, timeoutMs = 20 * 60_000, retried = false): Promise<MergeResult> {
+export async function mergeBranch(wt: Worktree, testCmd?: string, check?: string, timeoutMs = 20 * 60_000): Promise<MergeResult> {
   const t0 = Date.now()
-  const r = await mergeBranchInner(wt, testCmd, check, timeoutMs, retried, { rebase: 0, test: 0 })
+  const r = await mergeBranchInner(wt, testCmd, check, timeoutMs, 0, { rebase: 0, test: 0 })
   return { ...r, ms: { ...r.ms, total: Date.now() - t0 } }
 }
 
-async function mergeBranchInner(wt: Worktree, testCmd: string | undefined, check: string | undefined, timeoutMs: number, retried: boolean, ms: { rebase: number; test: number }): Promise<MergeResult> {
+async function mergeBranchInner(wt: Worktree, testCmd: string | undefined, check: string | undefined, timeoutMs: number, retries: number, ms: { rebase: number; test: number }): Promise<MergeResult> {
   if (git(wt.path, 'status', '--porcelain', '--untracked-files=no')) return { merged: false, reason: 'uncommitted changes in the worktree; commit them first' }
   if (git(wt.path, 'rev-list', '--count', `${wt.baseBranch}..HEAD`) === '0') return { merged: false, reason: 'nothing to merge: the branch has no new commits' }
   // Known before any test minute is spent: a refusal here costs the queue nothing.
@@ -146,6 +146,9 @@ async function mergeBranchInner(wt: Worktree, testCmd: string | undefined, check
     return { merged: false, reason: `conflicts with ${wt.baseBranch}; resolve them in the worktree (rebase onto ${wt.baseBranch}) and submit again`, conflicts, ms }
   }
   ms.rebase = Date.now() - tr
+  // What lands is this commit, not whatever the branch name means after the tests: a person can commit
+  // in their own checkout meanwhile, and a tag can carry the same name.
+  let tested = git(wt.path, 'rev-parse', 'HEAD')
   let output = ''
   const key = `${git(wt.path, 'rev-parse', 'HEAD^{tree}')}\0${wt.base}\0${check ?? ''}\0${testCmd ?? ''}`
   const already = passed.has(key)
@@ -169,6 +172,10 @@ async function mergeBranchInner(wt: Worktree, testCmd: string | undefined, check
     }
   }
   if (!already && (check || testCmd)) remember(key)
+  if (git(wt.path, 'rev-parse', 'HEAD') !== tested) return { merged: false, reason: 'the branch got new commits while its tests ran; submit it again', output: withScan(output), ms }
+  // Somebody may have switched the base checkout during the tests: the merge would move that branch.
+  const on = git(wt.base, 'rev-parse', '--abbrev-ref', 'HEAD')
+  if (on !== wt.baseBranch) return { merged: false, reason: `the base checkout is on ${on} now, not on ${wt.baseBranch}; submit again when it is back`, output: withScan(output), ms }
   // Uncommitted edits in the base only stop the fast-forward when the branch changes the same
   // file; a log or data file the org appends to (outreach CSVs, say) is left as it is.
   const blocking = blockingBaseFiles(wt)
@@ -181,6 +188,7 @@ async function mergeBranchInner(wt: Worktree, testCmd: string | undefined, check
     git(wt.base, 'commit', '-qm', `chore: commit org notes before merge (${notes.join(', ')})`, '--', ...notes)
     try {
       git(wt.path, 'rebase', '-q', wt.baseBranch)
+      tested = git(wt.path, 'rev-parse', 'HEAD')
     } catch {
       const conflicts = git(wt.path, 'diff', '--name-only', '--diff-filter=U').split('\n').filter(Boolean)
       git(wt.path, 'rebase', '--abort')
@@ -188,13 +196,14 @@ async function mergeBranchInner(wt: Worktree, testCmd: string | undefined, check
     }
   }
   try {
-    git(wt.base, 'merge', '-q', '--ff-only', wt.branch)
+    git(wt.base, 'merge', '-q', '--ff-only', tested)
   } catch (err) {
     // The base moved while the tests ran (a lead committed its log, another merge landed):
-    // rebase onto it and test again, once, rather than bouncing the work back.
+    // rebase onto it and test again, rather than bouncing the work to the back of the queue. Twice:
+    // with one retry, five of seventeen refusals in six hours were this race (2026-12-10).
     const moved = git(wt.path, 'rev-list', '--count', `HEAD..${wt.baseBranch}`) !== '0'
-    if (moved && !retried) return mergeBranchInner(wt, testCmd, check, timeoutMs, true, ms)
-    return { merged: false, reason: `the base checkout refused the fast-forward: ${(err as Error).message.split('\n')[0]}`, output: withScan(output), ms }
+    if (moved && retries < 2) return mergeBranchInner(wt, testCmd, check, timeoutMs, retries + 1, ms)
+    return { merged: false, reason: moved ? `${wt.baseBranch} moved during each of ${retries + 1} test runs; submit again` : `the base checkout refused the fast-forward: ${(err as Error).message.split('\n')[0]}`, output: withScan(output), ms }
   }
   return { merged: true, commit: git(wt.base, 'rev-parse', '--short', 'HEAD'), output: withScan(output).slice(-1500), ...(already && (check || testCmd) ? { testsSkipped: true } : {}), ms }
 }

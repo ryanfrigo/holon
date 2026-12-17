@@ -46,6 +46,9 @@ Run it on your own machine and post yours. Add `--paid claude=200,codex=20` and 
 - **Model tiers.** Every spawn picks light, standard or heavy (Haiku, Sonnet or Opus on Claude), and free OpenCode models cost nothing. A runway in agent-minutes can shut the org down when it runs out.
 - **Traces.** Every run leaves a trace folder. It holds each terminal's screen over time with secrets redacted, the full action log, snapshots of the org chart and per-agent token counts read from each CLI's own logs. `node scripts/trace-report.ts` turns one into a review.
 
+- **Private projects.** One switch (`privacy: "strict"`) keeps a project off every free and third-party model: seats run only on your own Claude or Codex plan, and the digest, drafts and watcher calls run on Claude. Anything that does go to an outside model loses emails, phone numbers and VINs first, on top of credentials.
+- **Standing duties.** A department can have a job on a schedule, every N minutes or once a day at a set time. A head closed while idle is woken for it.
+
 - **Several orgs at once.** Each project gets its own daemon, departments and budget: a daily dollar cap, a run window, and department heads that close when they go quiet and reopen when someone messages them.
 
 The Board shows what the org needs from you and what it shipped. The Map shows the org chart live, with every message travelling between terminals. Click any box to get its terminal full-size.

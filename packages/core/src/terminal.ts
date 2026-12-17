@@ -1,10 +1,10 @@
 import { basename } from 'node:path'
 import { EventEmitter } from 'node:events'
-import { closeSync, fstatSync, readdirSync } from 'node:fs'
-import pty from 'node-pty'
 import headless from '@xterm/headless'
 import { keyBytes } from './keys.ts'
 import { AGENT_COMMANDS } from './adapters.ts'
+import type { PtyLike } from './pty-host-client.ts'
+import { dropPendingWrites, spawnPty, type PtySpec } from './pty-spawn.ts'
 
 export type TerminalState = 'running' | 'quiet' | 'exited'
 
@@ -39,26 +39,27 @@ function cleanEnv(): Record<string, string> {
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
 
-// One PTY plus a headless xterm that mirrors exactly what a viewer would see.
-// Open character-device descriptors of this process (ptys among them).
-function charDevices(): Set<number> {
-  const out = new Set<number>()
-  try { for (const f of readdirSync('/dev/fd')) { const fd = Number(f); try { if (fstatSync(fd).isCharacterDevice()) out.add(fd) } catch {} } } catch {}
-  return out
-}
+// Where a terminal's PTY lives when it is not a child of this process: `spawn` starts one elsewhere
+// (the terminal host), and `snapshot` is the screen of one already running there.
+export interface TerminalHosting { spawn: (spec: PtySpec) => PtyLike; snapshot?: string }
 
+// One PTY plus a headless xterm that mirrors exactly what a viewer would see.
 export class Terminal extends EventEmitter {
-  readonly pty: pty.IPty
+  readonly pty: PtyLike
+  readonly hosted: boolean
+  readonly ready: Promise<void>   // the snapshot, if any, is on the screen
   readonly screen: headless.Terminal
   exitCode: number | null = null
+  typing = 0   // type() calls with their Enter still to come
   // Agent TUIs repaint constantly while idle, so "quiet" means the rendered screen
   // stopped changing, not that the byte stream stopped.
   private lastChangeAt = Date.now()
   private lastSnapshot = ''
   private disposed = false
 
-  constructor(spec: TerminalSpec) {
+  constructor(spec: TerminalSpec, hosting?: TerminalHosting) {
     super()
+    this.hosted = !!hosting
     const cols = spec.cols ?? 120
     const rows = spec.rows ?? 40
     this.screen = new headless.Terminal({ cols, rows, scrollback: 5000, allowProposedApi: true })
@@ -68,19 +69,16 @@ export class Terminal extends EventEmitter {
     // loads the root config, so HOLON_FAKE_CLIS is unset there and a real CLI would otherwise launch.
     if ((process.env.HOLON_FAKE_CLIS === '1' || process.env.VITEST || process.env.NODE_ENV === 'test') && AGENT_COMMANDS.has(basename(spec.command)))
       throw new Error('refusing to start a real agent CLI under tests: ' + spec.command)
-    const before = charDevices()
-    this.pty = pty.spawn(spec.command, spec.args ?? [], {
-      name: 'xterm-256color',
+    this.pty = (hosting?.spawn ?? spawnPty)({
+      command: spec.command,
+      args: spec.args ?? [],
       cols,
       rows,
       cwd: spec.cwd,
       env: { ...cleanEnv(), ...spec.env, TERM: 'xterm-256color' },
     })
-    // node-pty opens the master twice and only ever closes the copy it uses, so each terminal
-    // leaked one pty: a daemon or test run hit macOS's limit of 511 and new terminals failed with
-    // posix_spawnp. The spare copy appeared during this synchronous call, so it is certainly ours.
-    const used = (this.pty as unknown as { _fd?: number })._fd
-    for (const fd of charDevices()) if (!before.has(fd) && fd !== used) { try { closeSync(fd) } catch {} }
+    // The snapshot holds no terminal queries, so replaying it types no replies into the seat.
+    this.ready = new Promise(resolve => { if (hosting?.snapshot) this.screen.write(hosting.snapshot, resolve); else resolve() })
     this.pty.onData(data => {
       if (this.disposed) return
       this.screen.write(data, () => this.noteChange())
@@ -88,7 +86,7 @@ export class Terminal extends EventEmitter {
     })
     this.pty.onExit(({ exitCode }) => {
       this.exitCode = exitCode
-      this.dropPendingWrites()
+      dropPendingWrites(this.pty)
       this.emit('exit', exitCode)
     })
     // Answer terminal queries (cursor position, device attributes) the way a real terminal would.
@@ -108,18 +106,14 @@ export class Terminal extends EventEmitter {
     return now - this.lastChangeAt
   }
 
+  // Time the machine slept is not time the seat was idle: move the last change forward by it.
+  creditSleep(ms: number, now = Date.now()) {
+    this.lastChangeAt = Math.min(this.lastChangeAt + ms, now)
+  }
+
   get state(): TerminalState {
     if (this.exitCode !== null) return 'exited'
     return Date.now() - this.lastChangeAt >= 1000 ? 'quiet' : 'running'
-  }
-
-  // node-pty flushes queued input with fs.write after the call returns. Input still queued when the
-  // process exits or the terminal is killed would land on a closed pty and log "Unhandled pty write
-  // error" (EIO/EBADF), so the queue is emptied at that point.
-  private dropPendingWrites() {
-    const ws = (this.pty as unknown as { _writeStream?: { _writeQueue?: unknown[]; dispose?: () => void } })._writeStream
-    if (ws?._writeQueue) ws._writeQueue.length = 0
-    try { ws?.dispose?.() } catch {}
   }
 
   write(data: string) {
@@ -130,14 +124,28 @@ export class Terminal extends EventEmitter {
   // Long or multi-line text goes in as one bracketed paste when the app asks for that
   // (agent TUIs do); typed raw, it arrives in bursts and the app keeps only part of it.
   // Enter is sent only after the screen settles, so it can't land mid-paste.
-  async type(text: string, submit = true) {
-    const paste = this.screen.modes.bracketedPasteMode && (text.includes('\n') || text.length > 200)
-    this.write(paste ? `\x1b[200~${text.replace(/\r?\n/g, '\r')}\x1b[201~` : text)
-    if (submit) {
-      await sleep(250)
-      if (paste) await this.waitQuiet(500, 15_000)
-      this.write('\r')
+  // Calls to one terminal run one after another: a second text is not written until the first has
+  // had its Enter, so two submissions can never merge into one input. With `settle`, the slot is
+  // held after Enter until the screen has been still for settle.quietMs (a /compact that runs for
+  // minutes), so the next text arrives after the work ends.
+  private typeTail: Promise<unknown> = Promise.resolve()
+  type(text: string, submit = true, settle?: { quietMs: number; timeoutMs: number }): Promise<void> {
+    this.typing++
+    const run = async () => {
+      try {
+        const paste = this.screen.modes.bracketedPasteMode && (text.includes('\n') || text.length > 200)
+        this.write(paste ? `\x1b[200~${text.replace(/\r?\n/g, '\r')}\x1b[201~` : text)
+        if (submit) {
+          await sleep(250)
+          if (paste) await this.waitQuiet(500, 15_000)
+          this.write('\r')
+          if (settle) await this.waitQuiet(settle.quietMs, settle.timeoutMs)
+        }
+      } finally { this.typing-- }
     }
+    const next = this.typeTail.then(run)
+    this.typeTail = next.catch(() => {})
+    return next
   }
 
   press(key: string) {
@@ -182,10 +190,17 @@ export class Terminal extends EventEmitter {
     this.screen.resize(cols, rows)
   }
 
+  // The daemon is going away for a restart: the process keeps running on the host.
+  detach() {
+    if (this.disposed) return
+    this.disposed = true
+    this.screen.dispose()
+  }
+
   kill() {
     if (this.disposed) return
     this.disposed = true
-    this.dropPendingWrites()
+    dropPendingWrites(this.pty)
     if (this.exitCode === null) this.pty.kill()
     this.screen.dispose()
   }

@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { errorText, holon, setProject, type Action, type Cli, type Directive, type Escalation, type Node, type Project } from './holon.ts'
+import { actionWord, byDaemon, errorText, holon, setProject, type Action, type Cli, type Directive, type Escalation, type Node, type Project } from './holon.ts'
 import { Pane } from './Pane.tsx'
 import { Board, InboxCard } from './Board.tsx'
+import { foldSlept } from '../../../../../packages/core/src/board.ts'
 import { Num } from './Num.tsx'
 import { press } from './press.ts'
 import { OrgMap } from './Map.tsx'
 import { Culture, Roster, SettingsView, UsagePanel } from './Org.tsx'
 import { Health } from './Health.tsx'
 import { Memory } from './Memory.tsx'
+import { Teams } from './Teams.tsx'
+import { PipelineView } from './Pipeline.tsx'
 import { Dashboard } from './Dashboard.tsx'
 
-type View = 'board' | 'health' | 'map' | 'org' | 'terminals' | 'culture' | 'memory' | 'settings'
+type View = 'board' | 'teams' | 'pipeline' | 'health' | 'map' | 'org' | 'terminals' | 'culture' | 'memory' | 'settings'
 
 // Projects across the top: one company per tab, each with its own daemon, org and settings.
 export function App() {
@@ -178,6 +181,8 @@ function Org({ project }: { project: Project }) {
             <button className={view === 'board' ? 'on' : ''} onClick={() => setView('board')}>
               Board{inbox > 0 && <span className="badge"><Num value={inbox} /></span>}
             </button>
+            <button className={view === 'teams' ? 'on' : ''} onClick={() => setView('teams')}>Teams</button>
+            <button className={view === 'pipeline' ? 'on' : ''} onClick={() => setView('pipeline')}>Pipeline</button>
             <button className={view === 'health' ? 'on' : ''} onClick={() => setView('health')}>Health</button>
             <button className={view === 'map' ? 'on' : ''} onClick={() => setView('map')}>Map</button>
             <button className={view === 'org' ? 'on' : ''} onClick={() => setView('org')}>Org</button>
@@ -187,7 +192,9 @@ function Org({ project }: { project: Project }) {
             <button className={view === 'settings' ? 'on' : ''} onClick={() => setView('settings')}>Settings</button>
           </div>
         </nav>
-        {view === 'health' ? <Health actions={actions} escalations={escalations} directive={directive} />
+        {view === 'health' ? <Health actions={actions} escalations={escalations} directive={directive} onGo={setView} />
+          : view === 'teams' ? <Teams nodes={shown} actions={actions} directive={directive} onOpen={open} />
+          : view === 'pipeline' ? <PipelineView actions={actions} onOpen={open} />
           : view === 'org' ? <Roster onOpen={open} />
           : view === 'culture' ? <Culture />
           : view === 'memory' ? <Memory />
@@ -355,18 +362,19 @@ function NewTerminal({ nodes, workspace, onCreated }: { nodes: Node[]; workspace
       </select>
       <input placeholder="Working directory" value={cwd} onChange={e => setCwd(e.target.value)} />
       <select value={parentId} onChange={e => { setParentId(e.target.value); setCwd(nodes.find(n => n.id === e.target.value)?.cwd ?? workspace) }}>
-        <option value="">Reports to: nobody (top level)</option>
+        <option value="">Reports to: you (top level)</option>
         {nodes.map(n => <option key={n.id} value={n.id}>Reports to: {n.label}</option>)}
       </select>
       <label className="check">
         <input type="checkbox" checked={lead} disabled={cli === 'shell'}
           onChange={e => { setLead(e.target.checked); setYolo(e.target.checked) }} />
-        Lead (can drive its reports)
+        Lead (can start and drive its own terminals)
       </label>
       <label className="check">
         <input type="checkbox" checked={yolo} onChange={e => setYolo(e.target.checked)} disabled={cli === 'shell'} />
         Skip permission prompts
       </label>
+      {yolo && cli !== 'shell' && <p className="muted">The agent runs commands and edits files with no prompt to you first.</p>}
       <button type="submit">Create</button>
       {error && <p className="error">{error}</p>}
     </form>
@@ -379,16 +387,17 @@ function ActionLog({ actions, labels }: { actions: Action[]; labels: Map<string,
   const box = useRef<HTMLDivElement>(null)
   // Scroll the log itself; scrollIntoView would also scroll every pane around it (the Board opened half-scrolled).
   useEffect(() => { if (box.current) box.current.scrollTop = box.current.scrollHeight }, [actions.length])
+  const folded = useMemo(() => foldSlept(actions), [actions])
   const name = (id: string | null) => (id === null ? 'you' : labels.get(id) ?? id)
   return (
     <div className="log" ref={box}>
       {actions.length === 0 && <p className="muted">What your leads do shows up here.</p>}
-      {actions.map((a, i) => (
+      {folded.map(({ entry: a, count, minutes }, i) => (
         <div key={i} className={`entry ${QUIET_ACTIONS.has(a.action) ? 'dim' : ''} ${a.action}`}>
           <time>{new Date(a.ts).toLocaleTimeString()}</time>
-          <span className="who">{name(a.caller)}{a.target !== null || a.action === 'escalate' ? ` → ${name(a.target)}` : ''}</span>
-          <span className="what">{a.action}</span>
-          <span className="detail">{describe(a)}</span>
+          <span className="who">{byDaemon(a) ? 'Holon' : name(a.caller)}{a.target !== null || a.action === 'escalate' ? ` → ${name(a.target)}` : ''}</span>
+          <span className="what">{actionWord(a.action)}{count > 1 ? ` ×${count}` : ''}</span>
+          <span className="detail">{count > 1 ? `${minutes} min in all` : describe(a)}</span>
         </div>
       ))}
     </div>

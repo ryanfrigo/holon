@@ -52,6 +52,32 @@ describe('on-call department heads', () => {
     // a department name reaches the open head, without waking a second one
     await h.message(dir.id, 'qa', 'and b-2')
     expect(h.list().filter(n => n.dept === 'QA')).toHaveLength(1)
+
+    // the id of the head closed before this one is no longer benched: it still names the department
+    expect(await h.message(dir.id, qa.id, 'and b-3')).toEqual({ sent: woken.id })
+    await expect(h.message(dir.id, 'nobody-0000', 'x')).rejects.toThrow()
+  })
+
+  it('while the Claude week is on pace to run out, a woken head goes to the free pool', async () => {
+    const dir = h.create({ label: 'Director', cli: 'claude', cwd: home, lead: true })
+    running(dir.id)
+    h.setSettings({ departments: DEFAULT_SETTINGS.departments.map(d => ({ ...d, grade: 2 })) })
+    ;(h as any).directive.benched = { QA: { id: 'qa-0000', at: new Date().toISOString() } }
+    const week = (usedPct: number) => writeFileSync(join(home, 'claude-plan.json'), JSON.stringify({ at: Date.now(),
+      plan: { bars: [{ label: 'week', usedPct, resetsAt: new Date(later(72 * 60)).toISOString() }] } }))
+    week(78)   // 96 h in at 78%: out in about 27 h, reset in 72 h
+    await h.message(dir.id, 'qa', 'please review b-1')
+    expect(h.list().find(n => n.dept === 'QA')?.cli).toBe('opencode')
+    expect(h.recentActions().find(a => a.action === 'wake_head')?.args.cli).toBe('opencode')
+
+    for (const n of h.list().filter(n => n.dept === 'QA')) h.kill(n.id)
+    ;(h as any).directive.benched = { QA: { id: 'qa-0001', at: new Date().toISOString() } }
+    week(40)   // on pace to last: the head stays on Claude
+    await h.message(dir.id, 'qa', 'and b-2')
+    expect(h.list().find(n => n.dept === 'QA')?.cli).toBe('claude')
+
+    week(78)   // a head the Director opens follows the same rule
+    expect((await h.openDepartment(dir.id, 'Security')).cli).toBe('opencode')
   })
 
   it('a woken head is told what the closed one was doing', async () => {
@@ -224,6 +250,43 @@ describe('compaction', () => {
       expect(h.compact(later(10))).toEqual([])
       h.setSettings({ compactAtK: 500 })
       expect(h.compact(later(60))).toEqual([])               // under the new limit
+    } finally {
+      rmSync(dirname(file), { recursive: true, force: true })
+    }
+  })
+})
+
+describe('automated input to one seat', () => {
+  it('a beat that falls due while /compact is typed does not merge into it, and waits for the compaction', async () => {
+    ;(h as any).bootAt = 0
+    ;(h as any).compactSettleMs = 400
+    const t = h.create({ label: 'Director', cli: 'claude', cwd: home, lead: true })
+    running(t.id)
+    ;(h as any).directive.heartbeatMin = 1
+    const e = (h as any).entry(t.id)
+    e.info.sessionId = `test-${Date.now()}-beat`
+    const file = transcriptFor('claude', e.info.cwd, e.info.sessionId)!
+    mkdirSync(dirname(file), { recursive: true })
+    try {
+      const turn = JSON.stringify({ type: 'assistant', message: { id: 'm', stop_reason: 'end_turn', usage: { input_tokens: 1, cache_read_input_tokens: 400_000, cache_creation_input_tokens: 0 } } })
+      writeFileSync(file, turn + '\n' + JSON.stringify({ type: 'system', subtype: 'turn_duration' }) + '\n')
+      await quiet(t.id)
+      const writes: { at: number; data: string }[] = []
+      const write = e.term.write.bind(e.term)
+      e.term.write = (d: string) => { writes.push({ at: Date.now(), data: d }); write(d) }
+      ;(h as any).idleSince = 1
+      const now = Date.now() + 45_000
+      // The daemon's order within one pass is compact, then beat: both land in the same tick.
+      expect(h.compact(now)).toEqual([t.id])
+      expect(h.beat(now)).toBe(true)
+      await vi.waitFor(() => expect(writes.some(w => w.data.includes('Heartbeat'))).toBe(true), { timeout: 20_000, interval: 20 })
+      await vi.waitFor(() => expect(writes.filter(w => w.data === '\r')).toHaveLength(2), { timeout: 20_000, interval: 20 })
+      const seq = writes.map(w => w.data.startsWith('/compact') ? 'compact' : w.data.includes('Heartbeat') ? 'beat' : w.data === '\r' ? 'enter' : 'other')
+      // Each text is followed by its own Enter before the next text is written.
+      expect(seq).toEqual(['compact', 'enter', 'beat', 'enter'])
+      // The beat waited out the compaction (screen still for compactSettleMs) instead of following Enter at once.
+      const enter1 = writes[1].at, beatAt = writes[2].at
+      expect(beatAt - enter1).toBeGreaterThanOrEqual(350)
     } finally {
       rmSync(dirname(file), { recursive: true, force: true })
     }

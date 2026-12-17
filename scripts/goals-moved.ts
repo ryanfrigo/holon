@@ -1,6 +1,10 @@
-// How many org goal numbers changed in the last N hours (default 24), from each org's goal-history.jsonl.
-// The first reading of a number is not a move. The holon org itself is left out: it measures the others.
-// A fall to 0 that returns to its old value moved nothing: a failed check or an outage that ended, not progress.
+// How many org goal numbers moved toward their goal in the last N hours (default 24), from each org's goal-history.jsonl.
+// Only a metric that measures an outside result counts: kind 'outcome' AND a direction (better: 'up' | 'down') in directive.json.
+// Anything else is not counted: no kind, no direction, kind 'output' (the org's own work), service checks.
+// A move is a new best: a reading better than every earlier reading. A decline never counts, and a number that
+// dips (an outage, noise) and comes back to its old level moved nothing. The first reading is not a move.
+// The count is of numbers, not moves: one metric that sets five new bests counts once.
+// The holon org itself is left out: it measures the others.
 // Usage: node scripts/goals-moved.ts [hours] [--list]
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -12,36 +16,29 @@ const homes: [string, string][] = [['root', root]]   // the first org lives in ~
 const projects = join(root, 'projects')
 if (existsSync(projects)) for (const p of readdirSync(projects)) if (p !== 'holon') homes.push([p, join(projects, p)])
 
-let moves = 0
+const moved = new Set<string>()   // org + metric name
 for (const [org, home] of homes) {
   const f = join(home, 'goal-history.jsonl')
   if (!existsSync(f)) continue
-  // A metric tagged output today is output in its older, untagged rows too.
-  let output = new Set<string>()
-  try { output = new Set((JSON.parse(readFileSync(join(home, 'directive.json'), 'utf8')).goalMetrics ?? []).filter((m: { kind?: string } | null) => m?.kind === 'output').map((m: { name: string }) => m.name)) } catch {}
-  const last = new Map<string, number>()
-  const fell = new Map<string, { at: string; name: string; value: number; from: number }>()   // a fall to 0 not yet settled
-  const count = (e: { at: string; name: string; value: number }) => {
-    if (Date.parse(e.at) < since) return
-    moves++
-    if (process.argv.includes('--list')) console.log(`${e.at} ${org}: ${e.name} -> ${e.value}`)
-  }
+  // name -> direction, for metrics that are outcomes with a stated direction. Nothing else is counted.
+  const better = new Map<string, 'up' | 'down'>()
+  try {
+    for (const m of JSON.parse(readFileSync(join(home, 'directive.json'), 'utf8')).goalMetrics ?? [])
+      if (m?.kind === 'outcome' && (m.better === 'up' || m.better === 'down')) better.set(m.name, m.better)
+  } catch {}
+  const best = new Map<string, number>()
   for (const line of readFileSync(f, 'utf8').split('\n')) {
     if (!line.trim()) continue
     let e: { at: string; name: string; value: number; kind?: string }
     try { e = JSON.parse(line) } catch { continue }
-    if (e.kind === 'output' || output.has(e.name)) continue
-    const prev = last.get(e.name)
-    last.set(e.name, e.value)
-    // The first reading is not a move, and neither is a re-measure of the same value.
-    if (prev === undefined || prev === e.value) continue
-    const down = fell.get(e.name)
-    fell.delete(e.name)
-    if (down?.from === e.value) continue
-    if (down) count(down)
-    if (e.value === 0) fell.set(e.name, { ...e, from: prev })
-    else count(e)
+    const dir = better.get(e.name)
+    if (!dir || e.kind === 'output' || typeof e.value !== 'number') continue
+    const prev = best.get(e.name)
+    best.set(e.name, prev === undefined ? e.value : dir === 'up' ? Math.max(prev, e.value) : Math.min(prev, e.value))
+    if (prev === undefined || !(dir === 'up' ? e.value > prev : e.value < prev)) continue
+    if (Date.parse(e.at) < since) continue
+    moved.add(`${org}\0${e.name}`)
+    if (process.argv.includes('--list')) console.log(`${e.at} ${org}: ${e.name} ${prev} -> ${e.value}`)
   }
-  for (const down of fell.values()) count(down)
 }
-console.log(moves)
+console.log(moved.size)

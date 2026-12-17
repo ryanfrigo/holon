@@ -69,17 +69,20 @@ export interface AwakeDeps {
   notify: (action: string, args: Record<string, unknown>) => void   // logged; the app shows it on the desktop
   ask: (message: string) => string                        // posts an owner ask, returns its id
   clearAsk: (id: string, why: string) => void
+  openAsks: () => string[]                                 // asks it posted that are still open; read from saved state, so a restart keeps them
   pid?: number
   now?: () => number
 }
 
-const LEVELS = [20, 10]
+// A notice under 20%; under 15% it is also an owner ask, the one power warning that is: the Mac is
+// about to stop every org and only a person can plug it in. Sleep notices close themselves on wake,
+// so as asks they filled the owner's inbox (13 in two weeks in one org, none a decision).
+const LEVELS = [20, 15]
 // More than this between two minute checks means the machine was asleep, not busy.
 const GAP_MS = 3 * 60_000
 
 export class Awake {
-  private level = 0                       // 0: none warned, 1: warned under 20, 2: warned under 10
-  private askIds = new Set<string>()
+  private level = 0                       // 0: none warned, 1: warned under 20, 2: warned under 15
   private assertion: { stop(): void } | null = null
   private lastSeen: number
   private sleepWarned = false
@@ -114,7 +117,7 @@ export class Awake {
         this.level = at
         const message = `Plug in the Mac: ${p.pct}% on battery, ${orgs} org${orgs > 1 ? 's' : ''} running; it will sleep and every org stops`
         this.d.notify('low_battery', { pct: p.pct, orgs, text: message })
-        this.askIds.add(this.d.ask(message))
+        if (at === 2) this.d.ask(message)
       }
     }
     return slept
@@ -122,8 +125,8 @@ export class Awake {
 
   private plugged() {
     this.level = 0
-    for (const id of this.askIds) this.d.clearAsk(id, 'plugged in')
-    this.askIds.clear()
+    this.sleepWarned = false   // or the next real sleep, with no gap seen in between, warns no one
+    for (const id of this.d.openAsks()) this.d.clearAsk(id, 'plugged in')
   }
 
   private release() { this.assertion?.stop(); this.assertion = null }
@@ -132,12 +135,13 @@ export class Awake {
   // nothing on AC; on battery it is the lid closing that sleeps the Mac, so only then does it warn.
   async suspending(reason: string, lock = false) {
     if (lock && (await this.d.power())?.source !== 'battery') return false
+    // No check of the assertion: caffeinate -i does not stop a lid-close sleep, even on AC. On 2026-11-27
+    // the lid shut on AC, the Mac slept, and the held assertion kept every org's warning quiet for 49h.
     const orgs = this.d.orgs()
     if (!orgs || this.sleepWarned || !this.d.claim()) return false
     this.sleepWarned = true
     const message = `The Mac is going to sleep (${reason}) with ${orgs} org${orgs > 1 ? 's' : ''} running; every org stops until it wakes. Open the lid or plug in and keep it awake.`
     this.d.notify('sleeping', { reason, orgs, text: message })
-    this.askIds.add(this.d.ask(message))
     return true
   }
 
@@ -149,8 +153,7 @@ export class Awake {
 
   private slept(ms: number) {
     this.sleepWarned = false
-    for (const id of this.askIds) this.d.clearAsk(id, 'awake again')
-    this.askIds.clear()
+    for (const id of this.d.openAsks()) this.d.clearAsk(id, 'awake again')
     return { sleptMin: Math.round(ms / 60_000) }
   }
 

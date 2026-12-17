@@ -231,7 +231,7 @@ describe('autopilot', () => {
     const dir = h.create({ label: 'Director', cli: 'shell', cwd: home })
     ;(h as any).directive = { text: 't', workspace: home, directorId: dir.id, goals: [], deliverables: [], status: 'running', startedAt: '', autopilot: true }
     await expect(h.escalate(dir.id, 'Should we run ads?')).rejects.toThrow(/Autopilot is on/)
-    void h.escalate(dir.id, 'Need a Google Ads API token', 1000, 'need', { blocks: 'none' })
+    void h.escalate(dir.id, 'Need a Google Ads API token', 1000, 'need', { blocks: 'none', ownerClass: 'secret', notCovered: 'no rule lets the org open an ads account' })
     expect(h.listEscalations()[0]).toMatchObject({ kind: 'need', status: 'open' })
     h.update(dir.id, 'Shipped G1')
     expect(h.getDirective()!.updates![0]).toMatchObject({ by: 'Director', text: 'Shipped G1' })

@@ -58,7 +58,7 @@ export function Roster({ onOpen }: { onOpen: (id: string) => void }) {
       {error && <p className="error">{error}</p>}
       <Reorganize />
       <h2>Departments · {depts.length}</h2>
-      {depts.length === 0 && <p className="muted">No departments yet. Start an org from the Directive box and the Director opens them as the work needs them.</p>}
+      {depts.length === 0 && <p className="muted">{staff.length ? 'No departments yet. The Director runs its seats directly; they are listed below.' : 'No departments yet. Start an org from the Directive box and the Director opens them as the work needs them.'}</p>}
       <div className="roles">{depts.map(card)}</div>
       <h2>Everyone else · {staff.length}</h2>
       <div className="roles">{staff.map(card)}</div>
@@ -93,7 +93,7 @@ function RoleDrawer({ role, roles, onClose, onTerminal, onGrade }: {
         <h3>{role.label}{role.dept ? <span className="tag">{role.dept}</span> : null}</h3>
         <button className="kill" onClick={onClose} title="Close">×</button>
       </div>
-      <p className="muted">{role.model ?? role.cli} · {role.grade === null ? 'no grade' : GRADE_LABEL[role.grade]} · {role.spentMin} runway min</p>
+      <p className="muted">{role.model ?? role.cli} · {role.grade === null ? 'no grade' : GRADE_LABEL[role.grade]} · <span title="Agent-minutes of paid labour this role has spent">{role.spentMin} runway min</span></p>
       {role.grade !== null && (
         <div className="grades">{GRADES.map(g => (
           <button key={g} className={`grade g${g} ${role.grade === g ? 'on' : ''} ${role.pendingGrade === g ? 'pending' : ''}`} onClick={() => onGrade(g)}>G{g}</button>
@@ -144,6 +144,7 @@ export function Culture() {
       <textarea className="culture" rows={18} value={text} onChange={e => setText(e.target.value)}
         placeholder="What the org values, how decisions get made, what done means." />
       <button onClick={save} disabled={text === saved}>Save culture</button>
+      <span className="muted">{text === saved ? 'Saved' : 'Unsaved changes'}</span>
       {error && <p className="error">{error}</p>}
     </div>
   )
@@ -190,6 +191,10 @@ export function SettingsView({ directive }: { directive: Directive | null }) {
           Use my OpenCode Go subscription for OpenCode roles
         </label>
         <p className="muted">G0 roles rotate across the pools that are on. With all off, G0 runs on G1.</p>
+        <label className="check">
+          <input type="checkbox" checked={s.privacy === 'strict'} onChange={e => edit({ ...s, privacy: e.target.checked ? 'strict' : 'open' })} />
+          Private project: nothing reaches a free or third-party model <span className="muted">every seat, digest and watcher call runs on my own Claude or Codex plan; the free switches above are forced off</span>
+        </label>
         <label className="check">
           <input type="checkbox" checked={s.freeFirst} onChange={e => edit({ ...s, freeFirst: e.target.checked })} />
           Free first: builders run on G0 unless their lead gives a reason for paid labor
@@ -263,6 +268,7 @@ export function SettingsView({ directive }: { directive: Directive | null }) {
       <div className="save-bar">
         <button onClick={save} disabled={!dirty}>Save settings</button>
         {msg && <span className="muted">{msg}</span>}
+        {!msg && <span className="muted">{dirty ? 'Unsaved changes' : 'Saved'}</span>}
       </div>
     </div>
   )
@@ -308,6 +314,7 @@ export function UsagePanel() {
       {plans.filter(p => p.bars.length || p.error || !/^(\$0\.00 in 7d · )?0\.0M tokens/.test(p.plan ?? '')).map(p => (
         <div key={p.provider} className="plan">
           <div className="plan-head"><b>{p.provider}</b><span className="muted">{p.plan ?? ''}</span></div>
+          {p.bars.some(b => / limit reached$/.test(b.label)) && <p className="muted">Limit reached: the plan is blocked, whatever the per-model bars below show.</p>}
           {p.bars.filter(b => b.usedPct > 0 || b.resetsAt).map(b => {
             const out = / limit reached$/.test(b.label)   // a wall, not a gauge: say so
             return (
