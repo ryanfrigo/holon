@@ -7,17 +7,17 @@ import { addWorktree, mergeBranch, removeWorktree } from '../src/worktree.ts'
 
 // The key is built here, never written out: a real-looking key in a test file is exactly
 // what this scan is meant to catch.
-const { scanFail, FAKE_KEY } = vi.hoisted(() => ({ scanFail: { on: false }, FAKE_KEY: 'sk-' + 'a'.repeat(40) }))
+const { scanFail, FAKE_KEY } = vi.hoisted(() => ({ scanFail: { on: '' }, FAKE_KEY: 'sk-' + 'a'.repeat(40) }))
 
 // execFileSync cannot be spied on directly (an ESM namespace is not configurable), so the
-// module is mocked and every call but the forced scan diff is passed through unchanged.
+// module is mocked and every call but the forced scan failure is passed through unchanged.
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>()
   return {
     ...actual,
     execFileSync: ((...a: Parameters<typeof actual.execFileSync>) => {
       const [file, args] = a
-      if (scanFail.on && file === 'git' && Array.isArray(args) && args.includes('diff') && args.includes('-U0')) {
+      if (scanFail.on && file === 'git' && Array.isArray(args) && args.includes(scanFail.on) && args.includes('-U0')) {
         throw new Error(`fatal: bad object ${FAKE_KEY}`)
       }
       return actual.execFileSync(...a)
@@ -104,6 +104,19 @@ it('commits an org log left uncommitted in the base, then merges without a secon
   expect(execFileSync('wc', ['-l', runs], { encoding: 'utf8' }).trim()).toMatch(/^1 /)
 })
 
+it('retests code that arrived on the base alongside automatic notes', async () => {
+  commit(base, 'HOLON-LOG.md', 'log\n')
+  const wt = addWorktree(base, join(root, 'wt-note-race'), 'holon/note-race')
+  commit(wt.path, 'feature.txt', 'feature\n')
+  writeFileSync(join(base, 'HOLON-LOG.md'), 'updated log\n')
+  const tests = `grep -qx one a.txt && echo changed > ${base}/a.txt && git -C ${base} commit -qm concurrent -- a.txt`
+  const r = await mergeBranch(wt, tests)
+  expect(r.merged).toBe(false)
+  expect(r.reason).toMatch(/tests failed/)
+  expect(existsSync(join(base, 'feature.txt'))).toBe(false)
+  expect(readFileSync(join(base, 'HOLON-LOG.md'), 'utf8')).toBe('updated log\n')
+})
+
 it('when the base moves while tests run, it rebases and tests again instead of failing', async () => {
   const wt = addWorktree(base, join(root, 'wt-race'), 'holon/race')
   commit(wt.path, 'b.txt', 'builder\n')
@@ -128,12 +141,26 @@ it('refuses to merge a branch that adds a secret-shaped line, naming file:line o
   expect(git(wt.path, 'status', '--porcelain', '--untracked-files=no')).toBe('')
 })
 
+it('refuses a credential removed in a later commit before tests or a fast-forward', async () => {
+  const wt = addWorktree(base, join(root, 'wt-history'), 'holon/history')
+  const before = git(base, 'rev-parse', 'HEAD')
+  commit(wt.path, 'config.ts', `// example\nconst key = "${FAKE_KEY}"\n`)
+  commit(wt.path, 'config.ts', '// example\n')
+  const marker = join(root, 'history-tests-ran')
+  const r = await mergeBranch(wt, `touch ${marker}`)
+  expect(r.merged).toBe(false)
+  expect(r.reason).toContain('1 warning(s) at config.ts:2')
+  expect(JSON.stringify(r)).not.toContain(FAKE_KEY)
+  expect(existsSync(marker)).toBe(false)
+  expect(git(base, 'rev-parse', 'HEAD')).toBe(before)
+})
+
 // A gate that cannot see must refuse, and its reason must not carry the git error (which can quote the diff).
-it('refuses to merge when the diff scan cannot run, without repeating the git error', async () => {
+it.each(['diff', 'log'])('refuses to merge when the %s scan cannot run, without repeating the git error', async command => {
   const wt = addWorktree(base, join(root, 'wt-blind'), 'holon/blind')
   commit(wt.path, 'b.txt', 'two\n')
   const marker = join(root, 'blind-tests-ran')
-  scanFail.on = true
+  scanFail.on = command
   try {
     const r = await mergeBranch(wt, `touch ${marker}`)
     expect(r.merged).toBe(false)
@@ -143,7 +170,7 @@ it('refuses to merge when the diff scan cannot run, without repeating the git er
     expect(JSON.stringify(r)).not.toContain(FAKE_KEY)
     expect(JSON.stringify(r)).not.toContain('bad object')
   } finally {
-    scanFail.on = false
+    scanFail.on = ''
   }
 })
 
@@ -154,6 +181,35 @@ it('merges the same line when it carries the secret-scan:allow marker', async ()
   expect(r.merged).toBe(true)
   expect(r.output).toContain('1 allowed (config.ts:1)')
   expect(r.output).not.toContain(FAKE_KEY)
+})
+
+it('accepts a subsequently marked fixture only when the same line was approved', async () => {
+  const wt = addWorktree(base, join(root, 'wt-history-allow'), 'holon/history-allow')
+  const line = `const key = "${FAKE_KEY}"`
+  commit(wt.path, 'config.ts', `${line}\n`)
+  commit(wt.path, 'config.ts', `// other fixture // secret-scan:allow\n`)
+  expect((await mergeBranch(wt)).merged).toBe(false)
+  commit(wt.path, 'config.ts', `${line} // secret-scan:allow\n`)
+  const r = await mergeBranch(wt)
+  expect(r.merged).toBe(true)
+  expect(r.output).toContain('1 allowed (config.ts:1)')
+  expect(JSON.stringify(r)).not.toContain(FAKE_KEY)
+})
+
+it('checks what the rebase will actually land when git drops a duplicate approval', async () => {
+  const wt = addWorktree(base, join(root, 'wt-rebased'), 'holon/rebased')
+  const line = `const key = "${FAKE_KEY}"`
+  commit(wt.path, 'temp.ts', `${line}\n`)
+  commit(wt.path, 'temp.ts', '// removed\n')
+  const fixture = `${line} // secret-scan:allow\n`
+  commit(wt.path, 'fixture.ts', fixture)
+  commit(base, 'fixture.ts', fixture)
+  const marker = join(root, 'rebased-tests-ran')
+  const r = await mergeBranch(wt, `touch ${marker}`)
+  expect(r.merged).toBe(false)
+  expect(r.reason).toContain('temp.ts:1')
+  expect(existsSync(marker)).toBe(false)
+  expect(existsSync(join(base, 'temp.ts'))).toBe(false)
 })
 
 it('still merges a clean branch and reports the scan clean', async () => {
@@ -227,6 +283,60 @@ it('a lookalike path (HOLON-LOG.md.bak, docs/inbox-old/) is not an org note', as
   }
 })
 
+it('reports the Node failure location before a long diff and omits assertion data', async () => {
+  mkdirSync(join(base, 'test'))
+  commit(base, 'test/example.test.mjs', [
+    "import { test } from 'node:test'",
+    "import assert from 'node:assert/strict'",
+    "test('private-description', () => { assert.equal('customer-data'.repeat(1000), 'private-expected') })",
+    "test('ok', () => {})",
+  ].join('\n'))
+  const wt = addWorktree(base, join(root, 'wt-report'), 'holon/report')
+  commit(wt.path, 'change.txt', 'update\n')
+  const r = await mergeBranch(wt, 'node --test --test-reporter=spec test/example.test.mjs; echo private-tail >&2; exit 1')
+  expect(r.merged).toBe(false)
+  expect(r.reason).toContain('test/example.test.mjs:3:')
+  expect(r.output).toContain('test/example.test.mjs:3:')
+  expect(r.output).toContain('1 failed of 2')
+  expect(r.reason + ' ' + r.output).not.toMatch(/private-|customer-data|AssertionError/)
+  expect(r.output).toContain('secret scan: clean')
+})
+
+it('does not reproduce untracked or absolute paths, even if no safe file remains', async () => {
+  const wt = addWorktree(base, join(root, 'wt-path'), 'holon/path')
+  commit(wt.path, 'change.txt', 'update\n')
+  const r = await mergeBranch(wt, "printf 'ℹ tests 1\\nℹ fail 1\\ntest at /private/a.test.ts:1:1\\ntest at test/secret.test.ts:2:2\\nprivate-title\\n'; exit 1")
+  expect(r.merged).toBe(false)
+  expect(r.reason).toContain('1 failed of 1')
+  expect(r.reason + ' ' + r.output).not.toMatch(/private|secret\.test/)
+})
+
+it('identifies a colorized Vitest failure without exposing the test title or stderr', async () => {
+  commit(base, 'first.test.ts', 'export {}\n')
+  const wt = addWorktree(base, join(root, 'wt-vitest'), 'holon/vitest')
+  commit(wt.path, 'change.txt', 'update\n')
+  const r = await mergeBranch(wt, "printf ' \\033[31mFAIL\\033[0m  first.test.ts > private-title\\nprivate-actual\\n' >&2; exit 1")
+  expect(r.merged).toBe(false)
+  expect(r.reason).toContain('first.test.ts')
+  expect(r.reason + ' ' + r.output).not.toContain('private-')
+  const located = await mergeBranch(wt, "printf ' FAIL  first.test.ts:39 > private-title\\n'; exit 1")
+  expect(located.reason).toContain('first.test.ts:39')
+  expect(located.output).not.toContain('private-')
+})
+
+it('retains a failure after a passing suite, and withholds interrupted failed reports', async () => {
+  const wt = addWorktree(base, join(root, 'wt-next'), 'holon/next')
+  commit(wt.path, 'change.txt', 'update\n')
+  const next = await mergeBranch(wt, "printf 'ℹ tests 1\\nℹ fail 0\\ncheck after suite failed\\n'; exit 6")
+  expect(next.output).toContain('check after suite failed')
+  for (const example of ['✖ private-title', 'TAP version 13\\nnot ok 1 - private-title', '⎯⎯⎯ Startup Error ⎯⎯⎯\\nprivate-field']) {
+    const r = await mergeBranch(wt, "printf '" + example + "\\n'; exit 1")
+    expect(r.merged).toBe(false)
+    expect(r.reason + ' ' + r.output).not.toContain('private-')
+    expect(r.reason).toContain('exited with code 1')
+  }
+})
+
 it('says why a silent test run failed: the signal that killed it, the exit code, or the timeout', async () => {
   const wt = addWorktree(base, join(root, 'wt-silent'), 'holon/silent')
   commit(wt.path, 'silent.txt', 'x\n')
@@ -273,6 +383,28 @@ it('does not rerun the tests for a tree that already passed, only for a changed 
   expect(second.testsSkipped).toBe(true)
   expect(count()).toBe(1)
   expect(readFileSync(join(base, 'again.txt'), 'utf8')).toBe('two\n')
+})
+
+it('does not cache a pass when the builder committed while the tests ran', async () => {
+  const wt = addWorktree(base, join(root, 'wt-new-head'), 'holon/new-head')
+  commit(wt.path, 'feature.txt', 'feature\n')
+  const marker = join(root, 'ran-once')
+  const tests = `test ! -f ${marker} && touch ${marker} && echo later > a.txt && git commit -qm later -- a.txt`
+  expect((await mergeBranch(wt, tests)).reason).toMatch(/new commits while its tests ran/)
+  commit(wt.path, 'a.txt', 'one\n')   // same tree as the first submission
+  expect((await mergeBranch(wt, tests)).reason).toMatch(/tests failed/)
+  expect(existsSync(join(base, 'feature.txt'))).toBe(false)
+})
+
+it('refuses and does not cache a pass when tests leave tracked edits', async () => {
+  const wt = addWorktree(base, join(root, 'wt-dirty-tests'), 'holon/dirty-tests')
+  commit(wt.path, 'feature.txt', 'feature\n')
+  const marker = join(root, 'ran-once')
+  const tests = `test ! -f ${marker} && touch ${marker} && echo later > a.txt`
+  expect((await mergeBranch(wt, tests)).reason).toMatch(/uncommitted changes/)
+  writeFileSync(join(wt.path, 'a.txt'), 'one\n')
+  expect((await mergeBranch(wt, tests)).reason).toMatch(/tests failed/)
+  expect(existsSync(join(base, 'feature.txt'))).toBe(false)
 })
 
 it('a moved base is a different tree: the tests run again, and a failure is never remembered', async () => {

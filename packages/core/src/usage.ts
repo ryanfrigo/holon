@@ -126,8 +126,48 @@ export const claudeContext = (file: string) => claudeTail(file).context
 
 interface Session { file: string; cwd: string; start: number }
 
-export function codexSessions(since: number): Session[] {
-  const root = join(homedir(), '.codex', 'sessions')
+// A Codex transcript can pass 512 MB, the most Node reads into one string (2026-12-20: a 516 MB
+// rollout zeroed the landed count). Read only the line needed, a chunk at a time.
+function firstLine(file: string): string {
+  const fd = openSync(file, 'r')
+  try {
+    const chunks: Buffer[] = []
+    for (let pos = 0, n; pos < 64 * 1024 * 1024; pos += n) {
+      const buf = Buffer.alloc(1024 * 1024)
+      n = readSync(fd, buf, 0, buf.length, pos)
+      const nl = buf.subarray(0, n).indexOf(10)
+      chunks.push(buf.subarray(0, nl >= 0 ? nl : n))
+      if (nl >= 0 || n < buf.length) break
+    }
+    return Buffer.concat(chunks).toString('utf8')
+  } finally { closeSync(fd) }
+}
+
+// The last line that has `marker`, parses and passes `ok`, read back from the end.
+export function lastLine(file: string, marker: string, ok: (j: any) => boolean = () => true): any {
+  const fd = openSync(file, 'r')
+  try {
+    let pos = fstatSync(fd).size, rest = Buffer.alloc(0)
+    while (pos > 0) {
+      const n = Math.min(pos, 1024 * 1024)
+      pos -= n
+      const buf = Buffer.alloc(n)
+      readSync(fd, buf, 0, n, pos)
+      let data = Buffer.concat([buf, rest])
+      let end = data.length
+      for (let nl = data.lastIndexOf(10, end - 1); nl >= 0; end = nl, nl = nl > 0 ? data.lastIndexOf(10, nl - 1) : -1) {
+        const line = data.subarray(nl + 1, end).toString('utf8')
+        if (line.includes(marker)) try { const j = JSON.parse(line); if (ok(j)) return j } catch {}
+      }
+      rest = data.subarray(0, end)
+    }
+    const line = rest.toString('utf8')
+    if (line.includes(marker)) try { const j = JSON.parse(line); if (ok(j)) return j } catch {}
+    return undefined
+  } finally { closeSync(fd) }
+}
+
+export function codexSessions(since: number, root = join(homedir(), '.codex', 'sessions')): Session[] {
   if (!existsSync(root)) return []
   const out: Session[] = []
   const walk = (d: string) => {
@@ -136,9 +176,8 @@ export function codexSessions(since: number): Session[] {
       const st = statSync(p)
       if (st.isDirectory()) walk(p)
       else if (f.endsWith('.jsonl') && st.mtimeMs >= since) {
-        const first = readFileSync(p, 'utf8').split('\n', 1)[0]
         try {
-          const meta = JSON.parse(first)
+          const meta = JSON.parse(firstLine(p))
           if (meta.type === 'session_meta') out.push({ file: p, cwd: meta.payload.cwd, start: Date.parse(meta.payload.timestamp ?? meta.timestamp) })
         } catch {}
       }
@@ -150,15 +189,15 @@ export function codexSessions(since: number): Session[] {
 
 export function codexUsage(file: string, home: string, model?: string): Usage {
   const u = zero()
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
-    if (!line.includes('"total_token_usage"')) continue
-    try {
-      const t = JSON.parse(line).payload.info.total_token_usage
+  // The totals are running sums, so the last line holds them all.
+  try {
+    const t = lastLine(file, '"total_token_usage"', j => !!j.payload?.info?.total_token_usage)?.payload.info.total_token_usage
+    if (t) {
       u.input = (t.input_tokens ?? 0) - (t.cached_input_tokens ?? 0)
       u.cacheRead = t.cached_input_tokens ?? 0
       u.output = (t.output_tokens ?? 0) + (t.reasoning_output_tokens ?? 0)
-    } catch {}
-  }
+    }
+  } catch {}
   const r = model ? userRates(home)[model] ?? CODEX_RATES[model] : undefined
   u.costUsd = r ? (u.input * r.in + u.output * r.out + u.cacheRead * (r.read ?? r.in)) / 1e6 : null
   return { ...u, source: file }

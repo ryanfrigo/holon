@@ -23,6 +23,16 @@ export interface ScanResult {
 // A line that carries this marker is a secret somebody meant to add: it is listed, not flagged.
 export const ALLOW_MARKER = 'secret-scan:allow'
 
+// Both the merge and the mirror must check every commit, including additions since
+// removed. An identical fixture explicitly marked in the final diff counts as marked
+// in the commit that added it too. Keep line numbers intact for every other warning.
+export function historyWarnings(diff: string, history: string): SecretWarning[] {
+  if (!diff.includes(ALLOW_MARKER)) return scanAdded(history).warnings
+  const bare = (l: string) => l.slice(1).split(ALLOW_MARKER)[0].replace(/\s*(\/\/|#|\/\*|<!--)?\s*$/, '').trim()
+  const marked = new Set(diff.split('\n').filter(l => l.startsWith('+') && l.includes(ALLOW_MARKER)).map(bare))
+  return scanAdded(history.split('\n').map(l => l.startsWith('+') && !l.startsWith('+++') && marked.has(bare(l)) ? '+' : l).join('\n')).warnings
+}
+
 // The patterns watcher.ts redacts with, in the same order, under names. redact() replaces what
 // it finds and keeps no name, so the rule behind a warning comes from here.
 const RULES: { name: string; re: RegExp }[] = [

@@ -17,7 +17,7 @@ import { AUDITOR_BRIEF, PEER_BRIEF, REVIEWER_NOTE, PEER_CLIS, newTask, type Shap
 import { daemonAlive, listProjects, rootOf } from './projects.ts'
 import { EXPIRED_ASK, LOGIN_ASK, LOST_ASK, LoginWatch, lostLabels, lostText, readLoginExpiry } from './login.ts'
 import { Awake, claimWarner, orgsRunning, publishRunning, readPmset, runCaffeinate, type Power } from './awake.ts'
-import { addWorktree, changedFiles, hasUnmergedWork, headCommit, unmergedCommits, mergeBranch, patchId, removeWorktree, run as runCmd, type MergeResult, type Worktree } from './worktree.ts'
+import { addWorktree, changedFiles, hasUnmergedWork, headCommit, unmergedCommits, mergeBranch, patchId, removeWorktree, reviewTarget, run as runCmd, type MergeResult, type Worktree } from './worktree.ts'
 import { PRIVATE_MODELS, clarify, digestPrompt, draftDirectiveUpdate, draftNewDirective, draftOrgDesign, summarize } from './digest.ts'
 import { countLanded, landedLog } from './landed.ts'
 import { checkoutOf, dropCheckout, liveCommit, mirror, pipeline, revOf, type Pipeline, type QueueItem } from './pipeline.ts'
@@ -178,6 +178,7 @@ export interface Directive {
   auditorId?: string
   lastAuditAt?: string
   lastNeedleAt?: string   // when the last daily needle review started
+  needleCoveredTo?: string   // end of the last commit window a reviewer reported on, or that had no commits
   autoscaleMin?: number   // retire helpers idle this long
   benched?: Record<string, { id: string; at: string; status?: string; transcript?: string }>   // departments whose idle head was closed; woken on demand
   dutyAt?: Record<string, string>   // department → when its standing duty last ran (ISO)
@@ -2294,7 +2295,8 @@ export class Holon extends EventEmitter {
         const to = e.info.parentId && this.nodes.has(e.info.parentId) ? e.info.parentId : null
         if (to) void this.entry(to).term.type(`${finding.issue === 'stuck-prompt' ? '[holon]' : '[holon watcher]'} ${finding.notify}`)
         else {
-          if (this.directive) this.directive.updates = [...(this.directive.updates ?? []).slice(-49), { ts: new Date(now).toISOString(), by: 'Watcher', text: finding.summary }]
+          // A model's summary read a screen anyone can write to (and often just restates the heartbeat): log only.
+          if (this.directive && !finding.issue.startsWith('model:')) this.directive.updates = [...(this.directive.updates ?? []).slice(-49), { ts: new Date(now).toISOString(), by: 'Watcher', text: finding.summary }]
           // Nobody above this seat reads a typed line, and updates go unread: a prompt on a lead-less seat
           // stops its whole org, so tell the person. Once per prompt, once more if it is still up after 30 min.
           if (finding.issue === 'stuck-prompt') {
@@ -2410,7 +2412,11 @@ export class Holon extends EventEmitter {
 
   // ── needle review: once a day, a read-only reviewer from another model family ──
 
-  private needle: { id: string; startedAt: number; seenAt: number } | null = null
+  private needle: { id: string; startedAt: number; seenAt: number; until: number } | null = null
+  // A review covers the commits since the last delivered one, so a day lost to a quota skip, a reviewer
+  // that timed out, an unreadable repo or a long sleep is read the next time. At most a week back, to keep
+  // the brief bounded.
+  static NEEDLE_MAX_LOOKBACK_MS = 7 * 24 * 60 * 60_000
   private needleBase = Date.now()   // when this daemon started: the first review is due 15 minutes later
   needleTimeoutMs = 45 * 60_000
 
@@ -2458,9 +2464,25 @@ export class Holon extends EventEmitter {
     if (!force && (!this.settings.needleReview || !this.needleDue(now))) return null
     dir.lastNeedleAt = new Date(now).toISOString()
     this.saveDirective()
-    const since = new Date(now - 24 * 60 * 60_000).toISOString()
-    const logs = landedLog(this.opts.home, dir.workspace, since, new Date(now).toISOString())
-    if (!logs.length) { this.log(null, dir.directorId, 'needle_review', { skipped: 'no commits landed in the last 24h' }); return null }
+    const covered = Date.parse(dir.needleCoveredTo ?? '')
+    const floor = now - Holon.NEEDLE_MAX_LOOKBACK_MS, capped = !Number.isNaN(covered) && covered < floor
+    const sinceMs = Number.isNaN(covered) ? now - 24 * 60 * 60_000 : Math.min(now, Math.max(covered, floor))
+    const since = new Date(sinceMs).toISOString(), until = new Date(now).toISOString(), span = flatFor(now - sinceMs)
+    // The first attempt starts the cursor at its window, so a skip or failure before any report still keeps that day.
+    if (Number.isNaN(covered)) { dir.needleCoveredTo = since; this.saveDirective() }
+    const failed: string[] = []
+    const logs = landedLog(this.opts.home, dir.workspace, since, until, failed)
+    if (!logs.length) {
+      // Nothing to read counts as covered only when every repo was read: git errors also return nothing.
+      if (failed.length) {
+        this.log(null, dir.directorId, 'needle_review', { skipped: `could not read ${failed.join(', ')}; the window from ${since} is kept` })
+        return null
+      }
+      dir.needleCoveredTo = until
+      this.saveDirective()
+      this.log(null, dir.directorId, 'needle_review', { skipped: `no commits landed from ${since} to ${until}` })
+      return null
+    }
     const director = this.entry(dir.directorId).info
     // The log goes to a file: typing tens of thousands of characters into a TUI gets cut off.
     const logFile = join(this.opts.home, 'needle', `${new Date(now).toISOString().slice(0, 16).replace(/[:T]/g, '-')}.log`)
@@ -2470,7 +2492,8 @@ export class Holon extends EventEmitter {
     const cli = this.needleCli(director.cli, now)
     if (!cli) { this.log(null, dir.directorId, 'needle_review', { skipped: `no other model family available (Director is on ${director.cli})` }); return null }
     const reviewer = this.create({ label: 'Needle Review', cli, cwd: dir.workspace, parentId: dir.directorId, lead: true, readOnly: true, tier: cli === 'opencode' ? 'standard' : 'heavy' })
-    this.needle = { id: reviewer.id, startedAt: now, seenAt: now }
+    // A report covers the window only when every repo was read; otherwise the cursor stays for the next review.
+    this.needle = { id: reviewer.id, startedAt: now, seenAt: now, until: failed.length ? sinceMs : now }
     this.log(null, reviewer.id, 'needle_review', { started: true, cli, model: reviewer.model, director: director.cli })
     try {
       await this.clearStartup(reviewer.id)
@@ -2479,7 +2502,9 @@ export class Holon extends EventEmitter {
         'You are read-only: do not edit files, commit, push, merge or run anything that changes state. You may read code and diffs (git show, git diff).\n\n' +
         `Directive: ${dir.text.slice(0, 600)}\nWorkspace: ${dir.workspace}\n\n` +
         `Start from the numbers, not the commits. Goals and their metrics (value, when it last changed, how long it has been flat, recent history):\n${this.needleGoalBrief(now)}\n\n` +
-        `Commits landed on the org's base branch in the last 24h:\n${summary}\nThe full git log with stats is in ${logFile}; read it after the numbers, then read the diffs you need.\n\n` +
+        `Commits landed on the org's base branch from ${since} to ${until} (${span}): ` +
+        (capped ? `the ${flatFor(Holon.NEEDLE_MAX_LOOKBACK_MS)} limit; unreviewed commits before ${since} are left out.` : 'the commits no delivered review has covered yet (a first review reads the last 24h).') +
+        (failed.length ? ` Could not read ${failed.join(', ')}; the next review reads this window again.` : '') + `\n${summary}\nThe full git log with stats is in ${logFile}; read it after the numbers, then read the diffs you need.\n\n` +
         `Then send ONE message to the Director (message tool, to "${dir.directorId}") with four parts: ` +
         '1) for each flat number, the bottleneck, and whether any landed commit could plausibly move it (read the diff before you say yes); also say which metrics count the org\'s own work (commits, tests, entities, log freshness) rather than an outcome, and propose an outcome number (something a user, customer or market did) for that goal; ' +
         '2) the commits that moved nothing, by hash; ' +
@@ -2516,6 +2541,8 @@ export class Holon extends EventEmitter {
     const n = this.needle
     if (!n) return
     this.needle = null
+    // Only a delivered report covers its window; a failed one leaves it for the next review.
+    if (result !== undefined && this.directive) { this.directive.needleCoveredTo = new Date(n.until).toISOString(); this.saveDirective() }
     if (this.nodes.has(n.id)) this.kill(n.id)
     this.log(null, n.id, 'needle_review', result === undefined ? { failed: reason } : { result: result.slice(0, 4000) })
   }
@@ -3236,13 +3263,18 @@ export class Holon extends EventEmitter {
     reviewers?: { cli: Cli; model?: string }[], report?: string): Promise<Verdict> {
     if (caller === null) throw new Error('only a terminal asks for a second opinion')
     const asker = this.entry(caller).info
-    // The Codex gate: the verdict is for the commit the branch stands at now. A commit made while
-    // the reviewer reads moves the branch off this key, and the gate stays shut for it.
-    const gated = report ? this.entry(report).info.worktree : undefined
-    if (report && !gated) throw new Error(`"${report}" has no worktree: report names the builder whose branch the reviewer reads`)
-    const gateKeys = gated ? [`${gated.branch}@${headCommit(gated)}`, `${gated.branch}#${patchId(gated)}`] : []
     // A reviewer is read-only and spawns nothing: asking for a second opinion would hire another seat.
     if ([...this.reviews.values()].some(r => r.reviewer === caller) || asker.readOnly) throw new Error('you are a read-only seat: you cannot ask for a second opinion (that spawns a reviewer)')
+    const gated = report ? this.entry(report).info.worktree : undefined
+    if (report && !gated) throw new Error(`"${report}" has no worktree: report names the builder whose branch the reviewer reads`)
+    // Linked worktrees share Git objects. Read those from the base without loading a builder's
+    // dirty checkout or project settings. Every reviewer, including a fallback, gets the same diff.
+    const target = gated && reviewTarget(gated)
+    const cwd = gated?.base ?? this.directive?.workspace ?? asker.cwd
+    const inspect = target
+      ? `Review only this committed change. Run git diff --no-ext-diff --no-textconv ${target.range} --\n` +
+        `For file context use git show ${target.head}:path/to/file. Ignore working files, the index and moving refs. If you cannot inspect the diff, do not approve. `
+      : `Check the evidence yourself in ${cwd} (code, git log, tests, data). Look for what they might be missing. `
     // Another model family first; if a reviewer runs out of quota or dies, the next one takes over.
     const families = (['codex', 'opencode', 'claude'] as Cli[]).filter(c => this.installed(c) && (!this.private || PRIVATE_CLIS.includes(c))).sort((a, b) => Number(a === asker.cli) - Number(b === asker.cli))
     // A pool known to be out of quota is not asked (18 reviewers met a Codex wall Holon already knew of).
@@ -3262,7 +3294,7 @@ export class Holon extends EventEmitter {
     }
     for (const { cli, model } of order) {
       const id = `rev-${randomBytes(2).toString('hex')}`
-      const reviewer = this.create({ label: `Reviewer ${id}`, cli, model, cwd: this.directive?.workspace ?? asker.cwd, parentId: caller, lead: true, readOnly: true, tier: 'heavy' })
+      const reviewer = this.create({ label: `Reviewer ${id}`, cli, model, cwd, parentId: caller, lead: true, readOnly: true, tier: 'heavy' })
       this.log(caller, reviewer.id, 'second_opinion', { id, question, cli, model: reviewer.model })
       let resolveVerdict!: (v: Verdict) => void
       const verdict = new Promise<Verdict>(r => { resolveVerdict = r })
@@ -3270,11 +3302,11 @@ export class Holon extends EventEmitter {
       await this.clearStartup(reviewer.id)
       await this.entry(reviewer.id).term.type(`You are an independent reviewer (${cli}) giving a second opinion to ${asker.label}, who runs on ${asker.cli}. ` +
         `You can read everything and change nothing.\n\nQuestion: ${question}\n\nEvidence and context from them:\n${evidence}\n\n` +
-        `Check the evidence yourself in ${this.directive?.workspace ?? asker.cwd} (code, git log, tests, data). Look for what they might be missing. ` +
+        inspect +
         `Then call the verdict tool once with id "${id}": decision approve, revise or reject, and your reasoning with specifics.`)
       // Wait for the verdict, checking the reviewer can still work.
       // Resolves with the verdict, or with why there is none.
-      const result = await new Promise<Verdict | string>(resolve => {
+      let result = await new Promise<Verdict | string>(resolve => {
         const started = Date.now()
         let last = started, nudgedAt = 0, slept = 0
         const tick = setInterval(() => {
@@ -3299,7 +3331,7 @@ export class Holon extends EventEmitter {
               nudgedAt = now
               this.log(caller, reviewer.id, 'reviewer_nudge', { id, cli })
               void e.term.type(`You have not called verdict. Call the verdict tool now with id "${id}": approve, revise or reject, with your reasoning. ` +
-                `If the question did not reach you, here it is again: ${question}`).catch(() => {})
+                `If the question did not reach you, here it is again: ${question}` + (target ? `\n${inspect}` : '')).catch(() => {})
             } else if (now - nudgedAt >= this.reviewIdleMs) { clearInterval(tick); resolve('idle after a nudge') }
           }
         }, this.reviewPollMs)
@@ -3308,13 +3340,19 @@ export class Holon extends EventEmitter {
       this.reviews.delete(id)
       if (this.nodes.has(reviewer.id)) this.kill(reviewer.id)
       if (typeof result === 'string') { tried.push(cli); why[cli] = result; this.log(caller, null, 'reviewer_failover', { from: cli, why: result }); continue }
+      if (report && target && result.decision === 'approve') {
+        const current = this.nodes.get(report)?.info.worktree
+        if (!current || current !== gated || headCommit(current) !== target.head) {
+          result = { decision: 'none', reasoning: `Builder changed during review of ${target.head}. No approval recorded. Request a new review.` }
+        }
+      }
       this.kb?.write('decision', `Second opinion: ${question.replace(/\s+/g, ' ').slice(0, 70)}`,
         `Asked by ${asker.label}; reviewer ${cli}${tried.length ? ` (after ${tried.join(', ')} could not answer)` : ''}.\n\nVerdict: ${result.decision}\n\n${result.reasoning}`, 'reviewer')
       // The asker must see who answered: a Claude answer once stood in for Codex with no word of it,
       // and three stacks that needed a Codex approve looked reviewed.
       const who = `${cli}${reviewer.model ? ` (${reviewer.model})` : ''}`
       const note = `Reviewer: ${who}.${tried.length ? ` FAILOVER: ${tried.join(', ')} could not answer, so this is not a ${tried[0]} verdict. Why: ${reasons()}${resets()}.` : ''}`
-      if (report && result.decision === 'approve' && (this.settings.codexGateAny || (cli === 'codex' && !tried.length))) this.codexApproved(caller, report, gateKeys, cli)
+      if (report && target && result.decision === 'approve' && (this.settings.codexGateAny || (cli === 'codex' && !tried.length))) this.codexApproved(caller, report, target.keys, cli)
       return { ...result, reasoning: `${note}\n\n${result.reasoning}`, reviewer: who, ...(tried.length ? { failover: tried } : {}) }
     }
     // No verdict at all is an outcome of its own, not a failover: it is logged so it can be counted.

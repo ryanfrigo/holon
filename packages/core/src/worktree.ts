@@ -1,7 +1,8 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, readdirSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { scanAdded } from './secretscan.ts'
+import { stripVTControlCharacters } from 'node:util'
+import { historyWarnings, scanAdded } from './secretscan.ts'
 
 // Each code-changing builder gets its own git worktree and branch, so builders never edit
 // the same checkout. Work comes back through mergeBranch, one at a time.
@@ -48,9 +49,40 @@ function whyFailed(err: unknown, timeoutMs: number): string {
   return `could not run (${x.code ?? (err as Error)?.message ?? 'unknown error'})`
 }
 
-export function run(cmd: string, cwd: string, timeoutMs: number, env?: Record<string, string>): Promise<{ ok: boolean; output: string; why?: string; code?: number }> {
+// The Node spec reporter puts the useful part before the assertion diff. Never
+// forward the diff, test titles or command from a recognized failing test report.
+// Only a location in the submitted tree and small numeric counts can pass.
+function failedTests(cwd: string, tree: string, text: string): string | undefined {
+  const clean = stripVTControlCharacters(text)
+  if (!/^[ \t]*(?:test at |ℹ fail [1-9]|✖ |FAIL[ \t]|not ok \d|⎯+ Startup Error ⎯)/m.test(clean)) return
+  const total = /^ℹ tests (\d{1,8})\r?$/m.exec(clean)?.[1]
+  const fail = /^ℹ fail (\d{1,8})\r?$/m.exec(clean)?.[1]
+  const count = total && fail && +fail > 0 && +fail <= +total ? fail + ' failed of ' + total : 'test output withheld'
+  const files = new Map<string, string>()
+  for (const m of clean.matchAll(/^[ \t]*(?:test at |FAIL[ \t]+)(?:\.\/)?([\w][\w./-]{0,195}\.(?:spec|test)\.[cm]?[tj]sx?)(:\d{1,7}(?::\d{1,6})?)?(?=[ \t\r\n]|$)/gm)) {
+    if (m[1].includes('..') || files.has(m[1])) continue
+    files.set(m[1], m[2] ?? '')
+    if (files.size >= 8) break
+  }
+  if (!files.size) return count
+  try {
+    const paths = git(cwd, 'ls-tree', '-rz', '--name-only', tree, '--', ...files.keys()).split('\0')
+    const safe = paths.filter(p => files.has(p)).slice(0, 4).map(p => p + files.get(p))
+    return [count, ...safe].join(' · ')
+  } catch { return count }
+}
+
+export function run(cmd: string, cwd: string, timeoutMs: number, env?: Record<string, string>) {
+  return execute(cmd, cwd, timeoutMs, env)
+}
+
+function execute(cmd: string, cwd: string, timeoutMs: number, env?: Record<string, string>, testTree?: string): Promise<{ ok: boolean; output: string; why?: string; code?: number; report?: string }> {
   return new Promise(resolve => execFile(process.env.SHELL || '/bin/zsh', ['-lc', cmd], { cwd, timeout: timeoutMs, maxBuffer: 20 << 20, ...(env ? { env: { ...process.env, ...env } } : {}) },
-    (err, stdout, stderr) => resolve({ ok: !err, output: (stdout + stderr).slice(-3000), ...(err ? { why: whyFailed(err, timeoutMs), ...(typeof err.code === 'number' ? { code: err.code } : {}) } : {}) })))
+    (err, stdout, stderr) => {
+      const report = err && testTree ? failedTests(cwd, testTree, stdout + '\n' + stderr) : undefined
+      resolve({ ok: !err, output: report ?? (stdout + stderr).slice(-3000), ...(report ? { report } : {}),
+        ...(err ? { why: whyFailed(err, timeoutMs), ...(typeof err.code === 'number' ? { code: err.code } : {}) } : {}) })
+    }))
 }
 
 // A builder's acceptance check: a shell command that proves its work is done.
@@ -75,22 +107,20 @@ function runCheck(check: string, cwd: string): Promise<string> {
 // like a secret, never the secret itself. A warning refuses the merge; a line carrying the
 // secret-scan:allow marker does not. A scan that cannot run also refuses: a security gate that
 // lets the merge through when it is blind is not a gate.
-const secretScan = (wt: Worktree): { text: string; blocked: { file: string; line: number }[]; failed: boolean } => {
+const secretScan = (wt: Worktree, head: string): { text: string; reason?: string } => {
   try {
-    const diff = execFileSync('git', ['-C', wt.path, 'diff', '-U0', `${wt.baseBranch}...HEAD`],
+    const base = git(wt.path, 'rev-parse', wt.baseBranch)
+    const read = (...args: string[]) => execFileSync('git', ['-C', wt.path, ...args],
       { encoding: 'utf8', maxBuffer: 20 << 20, stdio: ['ignore', 'pipe', 'pipe'] })
-    const { warnings, allowed } = scanAdded(diff)
-    if (!warnings.length && !allowed.length) return { text: 'secret scan: clean', blocked: [], failed: false }
+    const diff = read('diff', '-U0', `${base}...${head}`)
+    const { warnings: visible, allowed } = scanAdded(diff)
+    const warnings = visible.length ? visible : historyWarnings(diff, read('log', '-p', '-m', '-U0', '--format=', `${base}..${head}`))
     const at = (xs: { file: string; line: number }[]) => xs.map(x => `${x.file}:${x.line}`).join(', ')
-    return {
-      text: `secret scan: ${warnings.length} warnings${warnings.length ? ` (${at(warnings)})` : ''}, ` +
-        `${allowed.length} allowed${allowed.length ? ` (${at(allowed)})` : ''}`,
-      blocked: warnings,
-      failed: false,
-    }
+    if (warnings.length) return { text: '', reason: `secret scan: ${warnings.length} warning(s) at ${at(warnings)}; add // secret-scan:allow to lines that are not secrets` }
+    return { text: allowed.length ? `secret scan: 0 warnings, ${allowed.length} allowed (${at(allowed)})` : 'secret scan: clean' }
   } catch {
     // The git error is not repeated: it can quote the diff it failed on.
-    return { text: 'secret scan: could not run', blocked: [], failed: true }
+    return { text: '', reason: 'secret scan could not run; merge refused until the branch can be scanned' }
   }
 }
 
@@ -130,12 +160,9 @@ async function mergeBranchInner(wt: Worktree, testCmd: string | undefined, check
   if (early.length) return { merged: false, reason: baseBlockedReason(wt, early), ms }
   // Before the rebase and the tests: what the branch adds, scanned for credentials. A warning
   // refuses the merge outright; otherwise the scan line rides along in the output as before.
-  const scan = secretScan(wt)
-  if (scan.failed) return { merged: false, reason: 'secret scan could not run; merge refused until the branch can be scanned' }
-  if (scan.blocked.length) {
-    const at = scan.blocked.map(x => `${x.file}:${x.line}`).join(', ')
-    return { merged: false, reason: `secret scan: ${scan.blocked.length} warning(s) at ${at}; add // secret-scan:allow to lines that are not secrets` }
-  }
+  const submitted = git(wt.path, 'rev-parse', 'HEAD')
+  let scan = secretScan(wt, submitted)
+  if (scan.reason) return { merged: false, reason: scan.reason, ms }
   const withScan = (out: string) => (out ? `${out}\n${scan.text}` : scan.text)
   const tr = Date.now()
   try {
@@ -149,8 +176,11 @@ async function mergeBranchInner(wt: Worktree, testCmd: string | undefined, check
   // What lands is this commit, not whatever the branch name means after the tests: a person can commit
   // in their own checkout meanwhile, and a tag can carry the same name.
   let tested = git(wt.path, 'rev-parse', 'HEAD')
+  // A rebase can drop a patch that marked a fixture. Check the exact new range.
+  if (tested !== submitted) scan = secretScan(wt, tested)
+  if (scan.reason) return { merged: false, reason: scan.reason, ms }
   let output = ''
-  const key = `${git(wt.path, 'rev-parse', 'HEAD^{tree}')}\0${wt.base}\0${check ?? ''}\0${testCmd ?? ''}`
+  const key = `${git(wt.path, 'rev-parse', `${tested}^{tree}`)}\0${wt.base}\0${check ?? ''}\0${testCmd ?? ''}`
   const already = passed.has(key)
   if (check && !already) {
     try {
@@ -163,16 +193,18 @@ async function mergeBranchInner(wt: Worktree, testCmd: string | undefined, check
   }
   if (testCmd && !already) {
     const tt = Date.now()
-    const t = await run(testCmd, wt.path, timeoutMs)
+    const t = await execute(testCmd, wt.path, timeoutMs, undefined, tested)
     ms.test += Date.now() - tt
     output = t.output
     if (!t.ok) {
       const quiet = !output.trim()
-      return { merged: false, reason: `tests failed: ${testCmd} (${t.why})${quiet ? ' with no output' : ''}`, output: withScan(output), ms }
+      return { merged: false, reason: `tests failed: ${t.report ?? testCmd} (${t.why})${quiet ? ' with no output' : ''}`, output: withScan(output), ms }
     }
   }
-  if (!already && (check || testCmd)) remember(key)
+  // A command may have passed on work that no longer matches the submitted tree.
+  if (git(wt.path, 'status', '--porcelain', '--untracked-files=no')) return { merged: false, reason: 'uncommitted changes in the worktree after tests; submit a clean checkout', output: withScan(output), ms }
   if (git(wt.path, 'rev-parse', 'HEAD') !== tested) return { merged: false, reason: 'the branch got new commits while its tests ran; submit it again', output: withScan(output), ms }
+  if (!already && (check || testCmd)) remember(key)
   // Somebody may have switched the base checkout during the tests: the merge would move that branch.
   const on = git(wt.base, 'rev-parse', '--abbrev-ref', 'HEAD')
   if (on !== wt.baseBranch) return { merged: false, reason: `the base checkout is on ${on} now, not on ${wt.baseBranch}; submit again when it is back`, output: withScan(output), ms }
@@ -181,18 +213,27 @@ async function mergeBranchInner(wt: Worktree, testCmd: string | undefined, check
   const blocking = blockingBaseFiles(wt)
   if (blocking.length) return { merged: false, reason: baseBlockedReason(wt, blocking), output: withScan(output), ms }
   const dirty = git(wt.base, 'status', '--porcelain', '--untracked-files=no').split('\n').filter(Boolean).map(l => l.replace(/^\s*\S+\s+/, ''))
-  // An org's own notes (its log, its inbox) are committed for it rather than refused, and the
-  // branch is rebased onto that commit; notes cannot change test results, so no second run.
+  // An org's own notes (its log, its inbox) can land without another test run, but a
+  // concurrent code change can also be picked up when we rebase onto those notes.
   const notes = dirty.filter(isNotes)
   if (notes.length) {
+    const beforeNotes = tested
     git(wt.base, 'commit', '-qm', `chore: commit org notes before merge (${notes.join(', ')})`, '--', ...notes)
     try {
       git(wt.path, 'rebase', '-q', wt.baseBranch)
       tested = git(wt.path, 'rev-parse', 'HEAD')
+      scan = secretScan(wt, tested)
+      if (scan.reason) return { merged: false, reason: scan.reason, ms }
     } catch {
       const conflicts = git(wt.path, 'diff', '--name-only', '--diff-filter=U').split('\n').filter(Boolean)
       git(wt.path, 'rebase', '--abort')
       return { merged: false, reason: `conflicts with ${wt.baseBranch}; resolve them in the worktree (rebase onto ${wt.baseBranch}) and submit again`, conflicts, ms }
+    }
+    const beyondNotes = git(wt.path, 'diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none',
+      beforeNotes, tested, '--', ...notes.map(f => `:(exclude,literal)${f}`))
+    if (beyondNotes) {
+      if (retries < 2) return mergeBranchInner(wt, testCmd, check, timeoutMs, retries + 1, ms)
+      return { merged: false, reason: 'code kept changing during notes rebases; submit again', output: withScan(output), ms }
     }
   }
   try {
@@ -231,11 +272,20 @@ export const hasUnmergedWork = (wt: Worktree): boolean => {
 
 // The diff's stable identity, unchanged by a rebase onto a newer base. Approvals keyed by
 // this survive the merge queue's own rebase.
-export const patchId = (wt: Worktree) => {
-  const diff = execFileSync('git', ['-C', wt.path, 'diff', `${wt.baseBranch}...HEAD`], { encoding: 'utf8', maxBuffer: 20 << 20, stdio: ['ignore', 'pipe', 'pipe'] })
+export const patchId = (wt: Worktree, range = `${wt.baseBranch}...HEAD`) => {
+  const diff = execFileSync('git', ['-C', wt.path, 'diff', '--no-ext-diff', '--no-textconv', range, '--'], { encoding: 'utf8', maxBuffer: 20 << 20, stdio: ['ignore', 'pipe', 'pipe'] })
   if (!diff.trim()) return ''
   const out = execFileSync('git', ['-C', wt.path, 'patch-id', '--stable'], { input: diff, encoding: 'utf8', maxBuffer: 20 << 20 })
   return out.trim().split(/\s+/)[0] ?? ''
+}
+
+// Resolve the same merge base as baseBranch...HEAD once. The reviewer and the gate must
+// use exactly the same commits even if a builder commits or the merge queue advances.
+export function reviewTarget(wt: Worktree) {
+  const head = headCommit(wt)
+  const base = git(wt.path, 'merge-base', wt.baseBranch, head)
+  const range = `${base}..${head}`
+  return { head, range, keys: [`${wt.branch}@${head}`, `${wt.branch}#${patchId(wt, range)}`] }
 }
 
 // Removes the worktree only when nothing uncommitted would be lost. The branch stays.

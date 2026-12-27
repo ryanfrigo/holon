@@ -51,6 +51,17 @@ it('a classifier finding stays out of the KB; old ones are hidden from search bu
   expect(kb.read(old).body).toMatch(/steerable/)
 }, 30_000)
 
+it('a classifier finding on a top-level seat stays out of the owner updates', async () => {
+  ;(h as any).directive = { text: 'd', goals: [], updates: [] }
+  const eng = h.create({ label: 'Eng', cli: 'opencode', cwd: home, grade: 0 })
+  await h.wait(null, eng.id, 2000, 20000)
+  await h.type(null, eng.id, `printf 'error: odd wall\\n'`)
+  await h.wait(null, eng.id, 1000)
+  await h.heal(Date.now() + 11 * 60_000, true)
+  expect(h.recentActions().some(a => a.action === 'heal' && a.args.issue === 'model:odd-wall')).toBe(true)
+  expect((h as any).directive.updates).toEqual([])
+}, 30_000)
+
 it('a Holon-closed ask is not saved as the owner; an ask from a closed seat closes, an ask to the owner stays', async () => {
   const kb = (h as any).kb = new Kb(join(home, 'kb-test'))
   const add = (id: string, from: string, to: string | null) => (h as any).escalations.set(id, { id, from, to, message: 'm', ts: new Date().toISOString(), status: 'open' })

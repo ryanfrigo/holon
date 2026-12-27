@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -49,21 +49,35 @@ export function countLanded(home: string, workspace: string | undefined, since: 
   return seen.size
 }
 
+// A ref counts as deleted only when git reads the repo and the name resolves to nothing: rev-parse
+// --verify --quiet exits 1 with no output. A name that resolves to a hash whose object cannot be read,
+// or any other status, is a read failure, so the commits behind it are not dropped.
+function refGone(repo: string, ref: string): boolean {
+  const r = spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '--quiet', ref], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+  return r.status === 1 && !r.stdout?.trim()
+}
+
 // The first-parent commits of the window with their file stats, for a reviewer to read, each commit
-// once under the first ref that has it. Refs with nothing new are left out.
-export function landedLog(home: string, workspace: string | undefined, since: string, until: string): { repo: string; ref: string; count: number; log: string }[] {
+// once under the first ref that has it. Refs with nothing new are left out. Each repo or ref that could
+// not be read goes into `failed`, so a caller can tell an empty window from an unreadable one.
+export function landedLog(home: string, workspace: string | undefined, since: string, until: string, failed: string[] = []): { repo: string; ref: string; count: number; log: string }[] {
   const seen = new Set<string>()
   const out: { repo: string; ref: string; count: number; log: string }[] = []
   for (const { repo, ref } of landedRefs(home, workspace)) {
-    if (!existsSync(repo)) continue
+    if (!existsSync(repo)) { failed.push(`${repo} @ ${ref}`); continue }
+    let hashes: string[]
+    try { hashes = firstParent(repo, ref, since, until) } catch {
+      if (!refGone(repo, ref)) failed.push(`${repo} @ ${ref}`)
+      continue
+    }
+    const fresh = hashes.filter((h) => !seen.has(h))
+    if (!fresh.length) continue
     try {
-      const fresh = firstParent(repo, ref, since, until).filter((h) => !seen.has(h))
-      if (!fresh.length) continue
-      for (const h of fresh) seen.add(h)
       const log = execFileSync('git', ['-C', repo, 'show', '--no-walk=unsorted', '--stat', '--format=commit %h %an %aI%n    %s', ...fresh],
         { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).trim()
+      for (const h of fresh) seen.add(h)
       out.push({ repo, ref, count: fresh.length, log })
-    } catch {}
+    } catch { failed.push(`${repo} @ ${ref}`) }
   }
   return out
 }

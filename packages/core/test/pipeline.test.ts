@@ -305,7 +305,10 @@ describe('pipeline()', () => {
     branch('part', 'r.txt')
     git(repo, 'checkout', '-q', '-b', 'integ', 'main~1'); git(repo, 'merge', '-q', '--no-commit', '--no-ff', 'part')
     writeFileSync(join(repo, 'only-here.txt'), 'x\n'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'merge part, with a fix')
-    git(repo, 'checkout', '-q', 'main'); git(repo, 'cherry-pick', 'part')
+    // -x adds a line to the message: a copy made in the same second onto the same parent would
+    // otherwise get part's own hash, and part would land by ancestry instead of by its patch.
+    git(repo, 'checkout', '-q', 'main'); git(repo, 'cherry-pick', '-x', 'part')
+    expect(git(repo, 'rev-parse', 'HEAD')).not.toBe(git(repo, 'rev-parse', 'part'))
     const p = await pipeline({ workspace: repo, branch: 'main' })
     expect(Object.fromEntries(p.branches.map(b => [b.name, b.state]))).toMatchObject({ two: 'landed', part: 'landed', integ: 'working' })
   })

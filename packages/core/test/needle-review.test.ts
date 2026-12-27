@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Holon } from '../src/holon.ts'
@@ -244,5 +244,133 @@ describe('daily needle review', () => {
     const brief = typed.map(t => t.text).join('\n')
     expect(brief.length).toBeLessThan(3000)
     expect(readFileSync(brief.match(/is in (\S+\.log);/)![1], 'utf8').length).toBeGreaterThan(brief.length)
+  })
+})
+
+describe("needle review coverage across skips, failures and sleep", () => {
+  const briefCommits = () => { const t = typed.map(x => x.text).join("\n"); const f = t.match(/is in (\S+\.log);/); return f ? readFileSync(f[1], "utf8") : "" }
+  const subjects = (log: string) => [...log.matchAll(/feat: change (\d+)/g)].map(m => Number(m[1])).sort((a, b) => a - b)
+
+  it("a quota skip keeps the day: the next review reads its commits, and the attempt cadence holds", async () => {
+    director("claude")
+    const t0 = Date.now() + DAY
+    landAt(t0 - 3600_000); const first = n
+    ;(h as any).quotaOutUntil = { codex: t0 + DAY, opencode: t0 + DAY }
+    expect(await h.needleReview(t0)).toBeNull()
+    expect(needleActions().at(-1)!.args.skipped).toMatch(/no other model family/)
+    expect((h as any).directive.lastNeedleAt).toBe(new Date(t0).toISOString())     // the attempt still counts for cadence
+    expect((h as any).directive.needleCoveredTo).toBe(new Date(t0 - DAY).toISOString())   // but covers nothing past the window start
+    ;(h as any).quotaOutUntil = {}
+    expect(await h.needleReview(t0 + 3600_000)).toBeNull()                         // not due again the same day
+    landAt(t0 + DAY - 3600_000); const second = n
+    typed = []
+    expect(await h.needleReview(t0 + DAY + 1000)).toBeTruthy()
+    expect(subjects(briefCommits())).toEqual([first, second])                      // the skipped day is not dropped
+    expect(typed.map(x => x.text).join("\n")).toContain(`from ${new Date(t0 - DAY).toISOString()} to ${new Date(t0 + DAY + 1000).toISOString()} (2d): the commits no delivered review has covered yet`)
+  })
+
+  it("a reviewer that times out leaves its window for the next one", async () => {
+    director()
+    const t0 = Date.now() + DAY
+    landAt(t0 - 1000); const first = n
+    await h.needleReview(t0)
+    for (let at = t0 + 60_000; at <= t0 + h.needleTimeoutMs + 60_000; at += 60_000) await h.needleReview(at)   // closed, no report
+    expect(needleActions().at(-1)!.args.failed).toBeTruthy()
+    expect((h as any).directive.needleCoveredTo).toBe(new Date(t0 - DAY).toISOString())
+    landAt(t0 + DAY + 1000); const second = n
+    typed = []
+    await h.needleReview(t0 + DAY + 2000)
+    expect(subjects(briefCommits())).toEqual([first, second])
+  })
+
+  it("a delivered review covers its window: the next one does not re-read old work", async () => {
+    const d = director()
+    const t0 = Date.now() + DAY
+    landAt(t0 - 1000); const first = n
+    const id = (await h.needleReview(t0))!
+    await h.message(id, d.id, "report")
+    expect((h as any).directive.needleCoveredTo).toBe(new Date(t0).toISOString())
+    landAt(t0 + DAY - 1000); const second = n
+    typed = []
+    await h.needleReview(t0 + DAY + 1000)
+    const read = subjects(briefCommits())
+    expect(read).toEqual([second])
+    expect(read).not.toContain(first)
+  })
+
+  it("after a long sleep the review reaches back past 24h, but never more than a week", async () => {
+    const d = director()
+    const t0 = Date.now() + DAY
+    landAt(t0 - 1000)
+    await h.message((await h.needleReview(t0))!, d.id, "report")
+    landAt(t0 + DAY + 12 * 3600_000); const mid = n                                // the Mac sleeps until t0 + 3 days
+    typed = []
+    await h.needleReview(t0 + 3 * DAY)
+    expect(subjects(briefCommits())).toEqual([mid])                               // 1 day before wake-up would have missed it
+    ;(h as any).closeNeedle("timed out")
+    // Ten days later with nothing delivered: only the last week is read.
+    landAt(t0 + 4 * DAY); const old = n
+    landAt(t0 + 12 * DAY); const recent = n
+    typed = []
+    await h.needleReview(t0 + 13 * DAY)
+    const read = subjects(briefCommits())
+    expect(read).toEqual([recent])
+    expect(read).not.toContain(old)
+    expect(read).not.toContain(mid)
+  })
+
+  // git errors also return no commits: an unreadable repo must not pass as an empty window.
+  const breakRepo = (r: string) => { renameSync(join(r, ".git"), join(r, ".git-off")); writeFileSync(join(r, ".git"), "gitdir: /nonexistent\n") }
+  const fixRepo = (r: string) => { rmSync(join(r, ".git")); renameSync(join(r, ".git-off"), join(r, ".git")) }
+
+  it("an unreadable workspace keeps the window, starts no reviewer, and the commits are read once it recovers", async () => {
+    director()
+    const t0 = Date.now() + DAY
+    landAt(t0 - 3600_000); const first = n
+    breakRepo(repo)
+    expect(await h.needleReview(t0)).toBeNull()
+    expect(reviewers()).toHaveLength(0)                                            // no agent was started
+    expect(needleActions().at(-1)!.args.skipped).toMatch(/could not read .* @ HEAD; the window from .* is kept/)
+    expect((h as any).directive.needleCoveredTo).toBe(new Date(t0 - DAY).toISOString())
+    fixRepo(repo)
+    landAt(t0 + DAY - 3600_000); const second = n
+    typed = []
+    expect(await h.needleReview(t0 + DAY + 1000)).toBeTruthy()
+    expect(reviewers()).toHaveLength(1)
+    expect(subjects(briefCommits())).toEqual([first, second])
+  })
+
+  it("a report with one repo unreadable does not move the cursor past that repo's commits", async () => {
+    const d = director()
+    const other = join(home, "other"); mkdirSync(other); sh(other, "init", "-q", "-b", "main")
+    writeFileSync(join(other, "b.ts"), "b"); sh(other, "add", "."); sh(other, "commit", "-qm", "base")
+    writeFileSync(join(home, "landed-refs.json"), JSON.stringify([{ repo: other, ref: "main" }]))
+    const t0 = Date.now() + DAY
+    landAt(t0 - 1000)
+    breakRepo(other)
+    const id = (await h.needleReview(t0))!
+    expect(id).toBeTruthy()
+    expect(typed.map(x => x.text).join("\n")).toContain(`Could not read ${other} @ main; the next review reads this window again.`)
+    await h.message(id, d.id, "report")
+    expect((h as any).directive.needleCoveredTo).toBe(new Date(t0 - DAY).toISOString())
+  })
+
+  it("the brief names the 7-day limit when unreviewed work is older", async () => {
+    const d = director()
+    const t0 = Date.now() + DAY
+    landAt(t0 - 1000)
+    await h.message((await h.needleReview(t0))!, d.id, "report")
+    landAt(t0 + 9 * DAY)
+    typed = []
+    await h.needleReview(t0 + 10 * DAY)
+    const since = new Date(t0 + 3 * DAY).toISOString()
+    expect(typed.map(x => x.text).join("\n")).toContain(`from ${since} to ${new Date(t0 + 10 * DAY).toISOString()} (7d): the 7d limit; unreviewed commits before ${since} are left out.`)
+  })
+
+  it("a window with no commits counts as covered", async () => {
+    director()
+    const t0 = Date.now() + 30 * DAY
+    expect(await h.needleReview(t0)).toBeNull()
+    expect((h as any).directive.needleCoveredTo).toBe(new Date(t0).toISOString())
   })
 })

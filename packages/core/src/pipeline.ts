@@ -3,7 +3,7 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, copyFileSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { ALLOW_MARKER, scanAdded } from './secretscan.ts'
+import { ALLOW_MARKER, historyWarnings } from './secretscan.ts'
 import type { Worktree } from './worktree.ts'
 
 export interface Commit { hash: string; at: number; subject: string }
@@ -186,9 +186,7 @@ export async function mirror(repo: string, remote: string, branch: string, commi
   const range = [`refs/remotes/${remote}/${branch}`, commit]
   const ends = await git(repo, 'diff', '-U0', ...range), all = await git(repo, 'log', '-p', '-m', '-U0', '--format=', range.join('..'))
   if (!ends.ok || !all.ok) return { ok: false, why: 'the secret scan could not run' }
-  const bare = (l: string) => l.slice(1).split(ALLOW_MARKER)[0].replace(/\s*(\/\/|#|\/\*|<!--)?\s*$/, '').trim()
-  const marked = new Set(ends.out.split('\n').filter(l => l.startsWith('+') && l.includes(ALLOW_MARKER)).map(bare))
-  const { warnings } = scanAdded(all.out.split('\n').map(l => l.startsWith('+') && !l.startsWith('+++') && marked.has(bare(l)) ? '+' : l).join('\n'))
+  const warnings = historyWarnings(ends.out, all.out)
   if (warnings.length) return { ok: false, why: `secret scan: ${[...new Set(warnings.map(w => `${w.file}:${w.line}`))].slice(0, 5).join(', ')}; mark a line that is not a secret with ${ALLOW_MARKER}` }
   const pushed = await run('git', ['push', '--quiet', remote, `${commit}:refs/heads/${branch}`])
   return pushed.ok ? { ok: true } : { ok: false, why: pushed.out.split('\n').at(-1) ?? 'git push failed' }

@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { isInstalled } from './adapters.ts'
 import { rootOf } from './projects.ts'
+import { lastLine } from './usage.ts'
 
 export interface PlanBar { label: string; usedPct: number; resetsAt?: string }
 export interface Plan { provider: string; plan?: string; bars: PlanBar[]; note?: string; checkedAt: string; error?: string }
@@ -180,37 +181,48 @@ export function codexPlan(dir = join(homedir(), '.codex', 'sessions')): Plan {
   } }
   walk(dir)
   for (const { f } of files.sort((a, b) => b.t - a.t).slice(0, 15)) {
-    const lines = readFileSync(f, 'utf8').trim().split('\n').reverse()
-    for (const l of lines) {
-      if (!l.includes('"rate_limits"')) continue
-      try {
-        const rl = JSON.parse(l).payload?.rate_limits
-        if (!rl?.primary) continue
-        const bar = (label: string, w: { used_percent: number; resets_at?: number }) => ({ label, usedPct: pct(w.used_percent), resetsAt: w.resets_at ? new Date(w.resets_at * 1000).toISOString() : undefined })
-        // A window that has reset since the log was written is empty now; its old percentage is stale.
-        const fresh = (b: ReturnType<typeof bar>) => b.resetsAt && Date.parse(b.resetsAt) <= Date.now() ? { label: b.label, usedPct: 0 } : b
-        return { provider: 'Codex', plan: rl.plan_type, bars: [fresh(bar('5-hour', rl.primary)), ...(rl.secondary ? [fresh(bar('week', rl.secondary))] : [])], checkedAt: new Date(statSync(f).mtimeMs).toISOString(), note: 'as of its last session' }
-      } catch {}
-    }
+    // By chunks from the end: a transcript can pass Node's 512 MB string limit (2026-12-20).
+    try {
+      const rl = lastLine(f, '"rate_limits"', j => !!j.payload?.rate_limits?.primary)?.payload.rate_limits
+      if (!rl) continue
+      const bar = (label: string, w: { used_percent: number; resets_at?: number }) => ({ label, usedPct: pct(w.used_percent), resetsAt: w.resets_at ? new Date(w.resets_at * 1000).toISOString() : undefined })
+      // A window that has reset since the log was written is empty now; its old percentage is stale.
+      const fresh = (b: ReturnType<typeof bar>) => b.resetsAt && Date.parse(b.resetsAt) <= Date.now() ? { label: b.label, usedPct: 0 } : b
+      return { provider: 'Codex', plan: rl.plan_type, bars: [fresh(bar('5-hour', rl.primary)), ...(rl.secondary ? [fresh(bar('week', rl.secondary))] : [])], checkedAt: new Date(statSync(f).mtimeMs).toISOString(), note: 'as of its last session' }
+    } catch {}
   }
   return { provider: 'Codex', bars: [], checkedAt: now(), error: 'no recent sessions' }
 }
 
-// OpenRouter: credits bought versus used. Free models need no credit, but are capped per day.
+// OpenRouter: a key's own spend cap when it has one (a capped key refuses paid models even with account
+// credit left), else the account's credits. A key file
+// the server rejects falls through to the next, so a stale key cannot hide a working one.
+// Free models need no credit, but are capped per day.
 const OPENROUTER_KEYS = [join(homedir(), '.config', 'holon', 'openrouter.key'), join(homedir(), '.config', 'openrouter', 'key')]
-export async function openrouterPlan(keyFile = OPENROUTER_KEYS.find(f => existsSync(f) && readFileSync(f, 'utf8').trim()) ?? OPENROUTER_KEYS[1]): Promise<Plan> {
-  if (!existsSync(keyFile)) return { provider: 'OpenRouter', bars: [], checkedAt: now(), error: 'no key' }
-  try {
-    const key = readFileSync(keyFile, 'utf8').trim()
-    const r = await fetch('https://openrouter.ai/api/v1/credits', { headers: { Authorization: `Bearer ${key}` } })
-    const d = (await r.json() as { data?: { total_credits: number; total_usage: number } }).data
-    if (!d) return { provider: 'OpenRouter', bars: [], checkedAt: now(), error: `HTTP ${r.status}` }
-    const left = d.total_credits - d.total_usage
-    return { provider: 'OpenRouter', plan: `$${left.toFixed(2)} credit left`, bars: [{ label: `$${d.total_usage.toFixed(0)} of $${d.total_credits.toFixed(0)}`, usedPct: pct((d.total_usage / (d.total_credits || 1)) * 100) }],
-      note: ':free models ~1000 requests/day', checkedAt: now() }
-  } catch (e) {
-    return { provider: 'OpenRouter', bars: [], checkedAt: now(), error: (e as Error).message.slice(0, 80) }
+export async function openrouterPlan(keyFiles = OPENROUTER_KEYS, get: typeof fetch = fetch): Promise<Plan> {
+  const keys = keyFiles.filter(f => existsSync(f)).map(f => readFileSync(f, 'utf8').trim()).filter(Boolean)
+  if (!keys.length) return { provider: 'OpenRouter', bars: [], checkedAt: now(), error: 'no key' }
+  const call = (path: string, key: string) => get(`https://openrouter.ai/api/v1/${path}`, { headers: { Authorization: `Bearer ${key}` } })
+  const note = ':free models ~1000 requests/day'
+  let error = ''
+  for (const key of keys) {
+    try {
+      const r = await call('key', key)
+      const k = (await r.json() as { data?: { usage: number; limit: number | null } }).data
+      if (!k) { error = `HTTP ${r.status}`; continue }
+      if (k.limit != null) return { provider: 'OpenRouter', plan: `$${Math.max(0, k.limit - k.usage).toFixed(2)} left on this key`,
+        bars: [{ label: `key $${k.usage.toFixed(0)} of $${k.limit.toFixed(0)}`, usedPct: pct((k.usage / (k.limit || 1)) * 100) }], note, checkedAt: now() }
+      const c = await call('credits', key)
+      const d = (await c.json() as { data?: { total_credits: number; total_usage: number } }).data
+      // The key works but has no cap, and the account balance did not come back: say so.
+      if (!d) return { provider: 'OpenRouter', bars: [], note, checkedAt: now(), error: `credits HTTP ${c.status}` }
+      return { provider: 'OpenRouter', plan: `$${(d.total_credits - d.total_usage).toFixed(2)} credit left`,
+        bars: [{ label: `$${d.total_usage.toFixed(0)} of $${d.total_credits.toFixed(0)}`, usedPct: pct((d.total_usage / (d.total_credits || 1)) * 100) }], note, checkedAt: now() }
+    } catch (e) {
+      error = (e as Error).message.slice(0, 80)
+    }
   }
+  return { provider: 'OpenRouter', bars: [], checkedAt: now(), error }
 }
 
 // OpenCode Go Plus: each model has a monthly dollar allowance, and at most 20% of it per 5 hours

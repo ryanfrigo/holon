@@ -77,8 +77,12 @@ it('a wall that names its reset (a model-only limit the plan bars do not show) p
   await h.type(null, dir.id, "printf 'You have hit your Fable limit · resets 11am (America/Los_Angeles)\\nUsage limit reached · limit resets 11am\\n'")
   await h.wait(null, dir.id, 1000)
   await h.heal(now, false)
-  const eleven = new Date(now); eleven.setHours(11, 0, 0, 0); if (eleven.getTime() <= now) eleven.setDate(eleven.getDate() + 1)
-  expect(h.paused).toMatchObject({ until: eleven.toISOString() })
+  // The first whole minute after now that a Los Angeles clock reads 11:00, whatever zone the host is in.
+  const la = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hourCycle: 'h23', hour: 'numeric', minute: 'numeric' })
+  let eleven = Math.floor(now / 60_000) * 60_000 + 60_000
+  while (la.format(eleven) !== '11:00') eleven += 60_000
+  expect(eleven - now).toBeLessThanOrEqual(25 * 3600_000)
+  expect(h.paused).toMatchObject({ until: new Date(eleven).toISOString() })
 })
 
 it('a stated reset inside the retry window holds only until then', async () => {

@@ -3,13 +3,16 @@
 import { PRIVATE_MODEL, runModel } from './watcher.ts'
 
 export const DIGEST_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b:free'
+// A free model can vanish behind a listed id (the one above answered 404 on 2026-12-26), and a
+// capped key refuses the paid fallback, so more free models stand between them.
+const FREE_BACKUPS = ['nvidia/nemotron-3.5-super-vl:free', 'nvidia/nemotron-3.5-lightning:free']
 // When the free pool is out for the day (OpenRouter answers 429), a cheap paid model keeps the owner's
 // digests and drafts coming: about $0.0005 a call.
 export const FALLBACK_MODEL = 'deepseek/deepseek-v4-flash'
 
 // A private project's digests and drafts run on the owner's own Claude plan and nowhere else.
 export const PRIVATE_MODELS = [PRIVATE_MODEL]
-const OPEN_MODELS = [DIGEST_MODEL, FALLBACK_MODEL]
+const OPEN_MODELS = [DIGEST_MODEL, ...FREE_BACKUPS, FALLBACK_MODEL]
 
 // Runs a prompt on the free model, then on the fallback; the first usable answer wins.
 export async function ask(prompt: string, input: string, ok: (out: string) => boolean, timeoutMs = 120_000, models = OPEN_MODELS): Promise<string | null> {

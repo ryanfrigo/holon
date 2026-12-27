@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { claim, claudeUsage, codexUsage, opencodeSessions, total } from '../src/usage.ts'
+import { claim, claudeUsage, codexSessions, codexUsage, opencodeSessions, total } from '../src/usage.ts'
 
 it('sums Claude usage once per message id and prices it by model', () => {
   const dir = mkdtempSync(join(tmpdir(), 'usage-'))
@@ -69,6 +69,21 @@ describe('Codex pricing', () => {
     writeFileSync(join(home, 'prices.json'), JSON.stringify({ 'gpt-6-astra': rates }))
     expect(codexUsage(file, home, 'gpt-6-astra').costUsd)
       .toBeCloseTo((600 * 2 + 200 * 3 + 400 * (rates.read ?? rates.in)) / 1e6, 8)
+  })
+
+  it('reads the last totals and the first line across 1 MB chunk edges', () => {
+    const home = mkdtempSync(join(tmpdir(), 'codex-big-'))
+    const day = join(home, '2026', '12', '18')
+    mkdirSync(day, { recursive: true })
+    const file = join(day, 'rollout.jsonl')
+    const big = 'x'.repeat(1_500_000)
+    const meta = JSON.stringify({ type: 'session_meta', payload: { cwd: '/w', timestamp: '2026-12-18T08:33:41Z', base_instructions: big } })
+    const event = (input: number) => JSON.stringify({ type: 'event_msg', payload: { info: { total_token_usage: {
+      input_tokens: input, cached_input_tokens: 400, output_tokens: 200, reasoning_output_tokens: 0,
+    } } } })
+    writeFileSync(file, [meta, event(500), big, event(1000), JSON.stringify({ type: 'response_item', text: big }), JSON.stringify({ type: 'other', total_token_usage: 1 }), '{"cut'].join('\n'))
+    expect(codexUsage(file, home, 'gpt-6-astra')).toMatchObject({ input: 600, cacheRead: 400, output: 200 })
+    expect(codexSessions(0, home)).toEqual([{ file, cwd: '/w', start: Date.parse('2026-12-18T08:33:41Z') }])
   })
 
   it('leaves an unknown model cost null', () => {

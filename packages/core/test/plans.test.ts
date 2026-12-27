@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { claudeKeychain, codexPlan, freePlan, goPlan, opencodeSpend, weekPace, weekSurplus } from '../src/plans.ts'
+import { claudeKeychain, codexPlan, freePlan, goPlan, opencodeSpend, openrouterPlan, weekPace, weekSurplus } from '../src/plans.ts'
 
 it('reads Codex limits from the newest session log', () => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-'))
@@ -17,6 +17,11 @@ it('reads Codex limits from the newest session log', () => {
   writeFileSync(join(dir, '2026', '10', '21', 'rollout-b.jsonl'), JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', rate_limits: stale } }) + '\n')
   expect(codexPlan(dir).bars.map(b => [b.label, b.usedPct, b.resetsAt])).toEqual([['5-hour', 0, undefined], ['week', 22, undefined]])
   expect(codexPlan(join(dir, 'none')).error).toBe('no recent sessions')
+  // The newest limits line lacks a primary window, and a long tail follows the good one.
+  const ev = (r: unknown) => JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', rate_limits: r } })
+  writeFileSync(join(dir, '2026', '10', '21', 'rollout-c.jsonl'), [ev({ ...rl, primary: { ...rl.primary, used_percent: 7 } }), 'x'.repeat(1_500_000), ev({ primary: null }), '{"cut'].join('\n'))
+  utimesSync(join(dir, '2026', '10', '21', 'rollout-c.jsonl'), new Date(Date.now() + 60_000), new Date(Date.now() + 60_000))
+  expect(codexPlan(dir).bars.map(b => [b.label, b.usedPct])).toEqual([['5-hour', 7], ['week', 22]])
 })
 
 describe('OpenCode Go Plus and free inference, from the OpenCode database', () => {
@@ -103,4 +108,29 @@ describe('weekPace', () => {
     writeFileSync(f + '.trail', JSON.stringify([{ at: t - 4 * 3_600_000, used: 59 }, { at: t - 3_600_000 - 60_000, used: 59 }, { at: t - 3_600_000 + 60_000, used: 60 }, { at: t, used: 60 }]))
     expect(weekPace(f, t)).toEqual({ usedPct: 60, outInH: 48, hoursLeft: 96 })        // the week's average, 60% in 72 h
   })
+})
+
+it('reads the OpenRouter key cap, past a key file the server rejects', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'or-'))
+  writeFileSync(join(dir, 'stale'), 'old\n'); writeFileSync(join(dir, 'live'), 'new\n')
+  const get = (async (url: string, init: { headers: Record<string, string> }) => {
+    const live = init.headers.Authorization === 'Bearer new'
+    if (!live) return new Response('{"error":{"code":401}}', { status: 401 })
+    return new Response(JSON.stringify(url.endsWith('/key') ? { data: { usage: 50.03, limit: 50 } } : { data: { total_credits: 390, total_usage: 352 } }))
+  }) as unknown as typeof fetch
+  const p = await openrouterPlan([join(dir, 'stale'), join(dir, 'live')], get)
+  expect(p.error).toBeUndefined()
+  expect(p.plan).toBe('$0.00 left on this key')
+  expect(p.bars).toEqual([{ label: 'key $50 of $50', usedPct: 100 }])
+  // Only rejected keys: the last error shows.
+  expect((await openrouterPlan([join(dir, 'stale')], get)).error).toBe('HTTP 401')
+})
+
+it('shows the error when an uncapped OpenRouter key gets no account balance', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'or-'))
+  writeFileSync(join(dir, 'k'), 'k\n')
+  const get = (async (url: string) => url.endsWith('/key')
+    ? new Response(JSON.stringify({ data: { usage: 3, limit: null } }))
+    : new Response('{"error":{"code":403}}', { status: 403 })) as unknown as typeof fetch
+  expect((await openrouterPlan([join(dir, 'k')], get)).error).toBe('credits HTTP 403')
 })

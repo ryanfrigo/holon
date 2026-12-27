@@ -68,3 +68,34 @@ it('counts a commit once when the workspace HEAD and the org branch share histor
   expect(log.map((l) => [l.ref, l.count])).toEqual([['HEAD', 3], ['holon/org', 2]])
   expect(log[1].log).not.toContain('shared')
 })
+
+it('landedLog reports an unreadable repo, but not a deleted branch in a readable one', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'landed-'))
+  const repo = join(dir, 'repo'), home = join(dir, 'home'), broken = join(dir, 'broken')
+  mkdirSync(repo); mkdirSync(home); mkdirSync(broken)
+  sh(repo, 'init', '-q', '-b', 'main')
+  writeFileSync(join(repo, 'a'), 'a'); sh(repo, 'add', '.'); sh(repo, 'commit', '-qm', 'a')
+  writeFileSync(join(broken, '.git'), 'gitdir: /nonexistent\n')
+  writeFileSync(join(home, 'landed-refs.json'), JSON.stringify([{ repo, ref: 'gone/branch' }, { repo: broken, ref: 'main' }]))
+  const since = '2000-01-01T00:00:00Z', until = '2030-01-01T00:00:00Z'
+  const failed: string[] = []
+  expect(landedLog(home, repo, since, until, failed).map((l) => [l.ref, l.count])).toEqual([['HEAD', 1]])
+  expect(failed).toEqual([`${broken} @ main`])
+  const none: string[] = []
+  landedLog(home, join(dir, 'missing'), since, until, none)
+  expect(none).toContain(`${join(dir, 'missing')} @ HEAD`)
+})
+
+it('landedLog reports a ref whose commit object is missing, not as a deleted branch', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'landed-'))
+  const repo = join(dir, 'repo'), home = join(dir, 'home')
+  mkdirSync(repo); mkdirSync(home)
+  sh(repo, 'init', '-q', '-b', 'main')
+  writeFileSync(join(repo, 'a'), 'a'); sh(repo, 'add', '.'); sh(repo, 'commit', '-qm', 'a')
+  // A well-formed hash with no object behind it: the name resolves, the commit cannot be read.
+  writeFileSync(join(repo, '.git', 'refs', 'heads', 'main'), '0123456789abcdef0123456789abcdef01234567\n')
+  writeFileSync(join(home, 'landed-refs.json'), JSON.stringify([{ repo, ref: 'main' }]))
+  const failed: string[] = []
+  expect(landedLog(home, repo, '2000-01-01T00:00:00Z', '2030-01-01T00:00:00Z', failed)).toEqual([])
+  expect(failed).toEqual([`${repo} @ HEAD`, `${repo} @ main`])
+})

@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Holon } from '../src/holon.ts'
+import { Terminal } from '../src/terminal.ts'
 import { launchFor } from '../src/adapters.ts'
 import { DEFAULT_SETTINGS, mergeSettings, needsCodex } from '../src/org.ts'
 
@@ -16,7 +17,7 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'holon-'))
   h = new Holon({ home, socketPath: join(home, 'holon.sock'), mcpEntry: '/dev/null' })
 })
-afterEach(() => h.shutdown())
+afterEach(() => { vi.restoreAllMocks(); h.shutdown() })
 
 const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8' })
 
@@ -76,6 +77,37 @@ describe('the Codex gate (settings.codexGate)', () => {
     expect((await second).decision).toBe('approve')
     await vi.waitFor(() => expect(existsSync(join(repo, 'lib', 'paywall.ts'))).toBe(true))
     expect(h.recentActions().some(a => a.action === 'approve' && a.args.dept === 'Codex')).toBe(true)
+  })
+
+  it('gives a read-only reviewer the exact committed diff even as both checkouts change', async () => {
+    const { repo, dir, b } = paywallRepo()
+    const base = git(repo, 'rev-parse', 'HEAD').trim()
+    const head = git(b.cwd, 'rev-parse', 'HEAD').trim()
+    const paywall = join(b.cwd, 'lib', 'paywall.ts')
+    writeFileSync(paywall, 'export const staged = true\n')
+    git(b.cwd, 'add', '.')
+    writeFileSync(paywall, 'export const unstaged = true\n')
+    writeFileSync(join(repo, 'README'), 'base moved\n')
+    git(repo, 'commit', '-qam', 'other landing')
+    // The directive may be rooted outside the builder's repository.
+    ;(h as any).directive.workspace = home
+    const typed = vi.spyOn(Terminal.prototype, 'type').mockImplementation(async () => {})
+    const asked = h.secondOpinion(dir.id, 'Ship?', '', undefined, [{ cli: 'codex' }], b.id)
+    git(b.cwd, 'commit', '-qm', 'changed while starting')
+    const r = await answer('approve')
+    const verdict = await asked
+    expect(r.cwd).toBe(repo)
+    expect(r.readOnly).toBe(true)
+    const prompt = typed.mock.calls[0]![0]
+    const command = `git diff --no-ext-diff --no-textconv ${base}..${head} --`
+    expect(prompt).toContain(command)
+    expect(prompt).toContain(`git show ${head}:`)
+    const diff = git(r.cwd, ...command.split(' ').slice(1))
+    expect(diff).toContain('+export {}')
+    expect(diff).not.toMatch(/staged|base moved/)
+    expect(verdict.decision).toBe('none')
+    expect(verdict.reasoning).toMatch(/changed/)
+    expect(h.recentActions().some(a => a.action === 'approve')).toBe(false)
   })
 
   it('an approve covers the commit that was read: a later commit shuts the gate again', async () => {
